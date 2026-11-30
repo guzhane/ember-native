@@ -226,6 +226,8 @@ fn run(
     let http = ember_data::clients::http_client();
     rt.block_on(async move {
         let mut queue: VecDeque<String> = VecDeque::new();
+        // URLs queued or downloading. A finished one leaves the set, so a later request
+        // (the retry of a failed download) is fetched again instead of dropped unanswered.
         let mut seen: HashSet<String> = HashSet::new();
         let mut running = tokio::task::JoinSet::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -264,6 +266,7 @@ fn run(
                 },
                 Some(r) = running.join_next(), if !running.is_empty() => {
                     if let Ok((url, res)) = r {
+                        seen.remove(&url);
                         if done.send((url, res)).is_err() {
                             return;
                         }
@@ -352,6 +355,45 @@ mod tests {
         // Sync pruned it: no stale path to a missing file.
         std::fs::remove_file(&p).unwrap();
         assert_eq!(a.resolve(url), "");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn failed_download_is_retried() {
+        // A port nothing listens on: every attempt fails at once (like art requested at boot
+        // before the network is up).
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/poster.jpg");
+        let d = std::env::temp_dir().join(format!("ember-art-retry-{}", std::process::id()));
+        let mut a = Art::start(d.clone(), d.join("sync"), Arc::new(|| {}));
+        let settle = |a: &mut Art| {
+            let t = Instant::now();
+            while a.pending() > 0 && t.elapsed() < Duration::from_secs(5) {
+                a.poll();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(a.resolve(&url), "");
+        settle(&mut a);
+        assert_eq!(a.pending(), 0, "first attempt answered");
+        assert!(matches!(a.state.get(&url), Some(State::Failed { .. })));
+        // The retry is due: it must really be attempted (and answered) again.
+        let Some(State::Failed { at, .. }) = a.state.get_mut(&url) else {
+            unreachable!()
+        };
+        *at = Instant::now() - retry_after(0) * 2;
+        assert_eq!(a.resolve(&url), "");
+        assert_eq!(a.pending(), 1);
+        settle(&mut a);
+        assert_eq!(a.pending(), 0, "the retry was dropped by the download thread");
+        assert!(matches!(
+            a.state.get(&url),
+            Some(State::Failed { tries: 1, .. })
+        ));
         let _ = std::fs::remove_dir_all(&d);
     }
 
