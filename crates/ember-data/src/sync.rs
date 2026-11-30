@@ -709,6 +709,33 @@ async fn incremental(eng: Rc<Engine>) {
     eng.notify(Change::Home);
 }
 
+/// `meta` key set while an empty Jellyfin library answer is waiting for a second opinion.
+const JF_EMPTY_KEY: &str = "jellyfin_empty_seen";
+
+/// Whether a library answer of `n` items may replace the stored one. An empty answer while
+/// the store has items (a server mid-rescan, a permission glitch) is refused once and taken
+/// only when the next sync's answer is empty too.
+fn accept_jellyfin_library(store: &Store, n: usize) -> bool {
+    if n > 0 {
+        let _ = store
+            .conn
+            .execute("DELETE FROM meta WHERE key = ?1", [JF_EMPTY_KEY]);
+        return true;
+    }
+    let have: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM jellyfin_items", [], |r| r.get(0))
+        .unwrap_or(0);
+    if have == 0 || store.meta(JF_EMPTY_KEY).ok().flatten().is_some() {
+        let _ = store
+            .conn
+            .execute("DELETE FROM meta WHERE key = ?1", [JF_EMPTY_KEY]);
+        return true;
+    }
+    let _ = store.set_meta(JF_EMPTY_KEY, &now().to_string());
+    false
+}
+
 fn problem(problems: &mut Vec<String>, eng: &Engine, msg: String) {
     let msg = eng.cfg.scrub(&msg);
     eng.warn(&msg);
@@ -821,6 +848,16 @@ async fn full_steps(eng: &Engine, store: &mut Store, problems: &mut Vec<String>)
             Ok::<_, String>((items, eps))
         };
         match lib.await {
+            Ok((items, _)) if !accept_jellyfin_library(store, items.len()) => {
+                ok = false;
+                problem(
+                    problems,
+                    eng,
+                    "jellyfin: the server listed no items; keeping the previous library \
+                     (an empty one is accepted when the next sync agrees)"
+                        .into(),
+                );
+            }
             Ok((items, e)) => {
                 if let Err(err) = store.replace_jellyfin_library(&items, &e) {
                     problem(problems, eng, format!("jellyfin: store: {err}"));
@@ -1095,6 +1132,34 @@ async fn cache_art(eng: &Engine, store: &Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_jellyfin_library_needs_two_syncs() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert!(
+            accept_jellyfin_library(&s, 0),
+            "nothing stored: nothing to protect"
+        );
+        let row = JellyfinItemRow {
+            id: "j".into(),
+            kind: "movie".into(),
+            title: "T".into(),
+            sort_name: "t".into(),
+            ..Default::default()
+        };
+        s.replace_jellyfin_library(&[row], &[]).unwrap();
+        assert!(
+            !accept_jellyfin_library(&s, 0),
+            "first empty answer refused"
+        );
+        assert!(accept_jellyfin_library(&s, 3), "a normal answer clears it");
+        assert!(
+            !accept_jellyfin_library(&s, 0),
+            "refused again after a good sync"
+        );
+        assert!(accept_jellyfin_library(&s, 0), "two in a row agree");
+        assert!(s.meta(JF_EMPTY_KEY).unwrap().is_none());
+    }
 
     #[test]
     fn retry_backoff_starts_fast_and_caps() {
