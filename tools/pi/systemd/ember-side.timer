@@ -1,0 +1,10 @@
+[Unit]
+Description=Start ember side services 30 s after boot
+
+[Timer]
+OnBootSec=30s
+Unit=ember-side.target
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

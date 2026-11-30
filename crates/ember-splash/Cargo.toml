@@ -1,0 +1,14 @@
+[package]
+name = "ember-splash"
+version.workspace = true
+edition.workspace = true
+description = "Boot splash: the Ember logo on a KMS dumb buffer from early boot until ember-app takes the screen"
+
+[dependencies]
+ember-core = { version = "0.1.0", path = "../ember-core" }
+libc = "0.2.191"
+png = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+drm = "0.14"
+drm-ffi = "0.9"

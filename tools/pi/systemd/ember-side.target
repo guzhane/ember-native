@@ -1,0 +1,6 @@
+# Side services hang off this target (`systemctl add-wants ember-side.target foo.service`) instead
+# of multi-user.target, so nothing optional competes with ember during the first seconds of boot.
+# ember-side.timer starts it 30 s after boot.
+[Unit]
+Description=Ember side services (started after Home is up)
+After=ember.service

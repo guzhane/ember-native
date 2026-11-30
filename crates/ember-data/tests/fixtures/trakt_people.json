@@ -1,0 +1,383 @@
+{
+ "cast": [
+  {
+   "character": "James Bond",
+   "characters": [
+    "James Bond"
+   ],
+   "person": {
+    "name": "Daniel Craig",
+    "ids": {
+     "trakt": 298317
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/298317/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Madeleine",
+   "characters": [
+    "Madeleine"
+   ],
+   "person": {
+    "name": "L\u00e9a Seydoux",
+    "ids": {
+     "trakt": 294330
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/294330/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Lyutsifer Safin",
+   "characters": [
+    "Lyutsifer Safin"
+   ],
+   "person": {
+    "name": "Rami Malek",
+    "ids": {
+     "trakt": 12537
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/12537/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Nomi",
+   "characters": [
+    "Nomi"
+   ],
+   "person": {
+    "name": "Lashana Lynch",
+    "ids": {
+     "trakt": 342311
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/342311/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "M",
+   "characters": [
+    "M"
+   ],
+   "person": {
+    "name": "Ralph Fiennes",
+    "ids": {
+     "trakt": 412280
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/412280/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Q",
+   "characters": [
+    "Q"
+   ],
+   "person": {
+    "name": "Ben Whishaw",
+    "ids": {
+     "trakt": 415893
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/415893/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Moneypenny",
+   "characters": [
+    "Moneypenny"
+   ],
+   "person": {
+    "name": "Naomie Harris",
+    "ids": {
+     "trakt": 4519
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/4519/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Tanner",
+   "characters": [
+    "Tanner"
+   ],
+   "person": {
+    "name": "Rory Kinnear",
+    "ids": {
+     "trakt": 425990
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/425990/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Felix Leiter",
+   "characters": [
+    "Felix Leiter"
+   ],
+   "person": {
+    "name": "Jeffrey Wright",
+    "ids": {
+     "trakt": 4758
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/4758/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Logan Ash",
+   "characters": [
+    "Logan Ash"
+   ],
+   "person": {
+    "name": "Billy Magnussen",
+    "ids": {
+     "trakt": 443914
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/443914/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Blofeld",
+   "characters": [
+    "Blofeld"
+   ],
+   "person": {
+    "name": "Christoph Waltz",
+    "ids": {
+     "trakt": 417862
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/417862/medium/headshot.webp"
+     ]
+    }
+   }
+  },
+  {
+   "character": "Valdo Obruchev",
+   "characters": [
+    "Valdo Obruchev"
+   ],
+   "person": {
+    "name": "David Dencik",
+    "ids": {
+     "trakt": 430590
+    },
+    "images": {
+     "headshot": [
+      "media.trakt.tv/people/430590/medium/headshot.webp"
+     ]
+    }
+   }
+  }
+ ],
+ "crew": {
+  "directing": [
+   {
+    "job": "Second Unit Director",
+    "jobs": [
+     "Second Unit Director"
+    ],
+    "person": {
+     "name": "Alexander Witt",
+     "ids": {
+      "trakt": 12177
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/12177/medium/headshot.webp"
+      ]
+     }
+    }
+   },
+   {
+    "job": "Third Assistant Director",
+    "jobs": [
+     "Third Assistant Director"
+    ],
+    "person": {
+     "name": "Emily Thomas",
+     "ids": {
+      "trakt": 326801
+     },
+     "images": {
+      "headshot": []
+     }
+    }
+   },
+   {
+    "job": "Director",
+    "jobs": [
+     "Director"
+    ],
+    "person": {
+     "name": "Cary Joji Fukunaga",
+     "ids": {
+      "trakt": 434127
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/434127/medium/headshot.webp"
+      ]
+     }
+    }
+   },
+   {
+    "job": "Other",
+    "jobs": [
+     "Other"
+    ],
+    "person": {
+     "name": "Rebecca Sheridan",
+     "ids": {
+      "trakt": 489037
+     },
+     "images": {
+      "headshot": []
+     }
+    }
+   },
+   {
+    "job": "Second Assistant Director",
+    "jobs": [
+     "Second Assistant Director"
+    ],
+    "person": {
+     "name": "Matthew Sharp",
+     "ids": {
+      "trakt": 1187039
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/1187039/medium/headshot.webp"
+      ]
+     }
+    }
+   }
+  ],
+  "writing": [
+   {
+    "job": "Screenplay",
+    "jobs": [
+     "Screenplay"
+    ],
+    "person": {
+     "name": "Phoebe Waller-Bridge",
+     "ids": {
+      "trakt": 180480
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/180480/medium/headshot.webp"
+      ]
+     }
+    }
+   },
+   {
+    "job": "Characters",
+    "jobs": [
+     "Characters"
+    ],
+    "person": {
+     "name": "Ian Fleming",
+     "ids": {
+      "trakt": 412170
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/412170/medium/headshot.webp"
+      ]
+     }
+    }
+   },
+   {
+    "job": "Story / Screenplay",
+    "jobs": [
+     "Story",
+     "Screenplay"
+    ],
+    "person": {
+     "name": "Neal Purvis",
+     "ids": {
+      "trakt": 423661
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/423661/medium/headshot.webp"
+      ]
+     }
+    }
+   },
+   {
+    "job": "Story / Screenplay",
+    "jobs": [
+     "Story",
+     "Screenplay"
+    ],
+    "person": {
+     "name": "Robert Wade",
+     "ids": {
+      "trakt": 423663
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/423663/medium/headshot.webp"
+      ]
+     }
+    }
+   },
+   {
+    "job": "Story / Screenplay",
+    "jobs": [
+     "Story",
+     "Screenplay"
+    ],
+    "person": {
+     "name": "Cary Joji Fukunaga",
+     "ids": {
+      "trakt": 434127
+     },
+     "images": {
+      "headshot": [
+       "media.trakt.tv/people/434127/medium/headshot.webp"
+      ]
+     }
+    }
+   }
+  ]
+ }
+}

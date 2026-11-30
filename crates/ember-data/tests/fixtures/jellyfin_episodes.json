@@ -1,0 +1,6 @@
+{"Items":[
+ {"Name":"Good News About Hell","Id":"je1","Type":"Episode","SeriesId":"js1","SeriesName":"Severance","ParentIndexNumber":1,"IndexNumber":1,"RunTimeTicks":34800000000,"UserData":{"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":"2024-06-10T20:00:00Z"},"ImageTags":{"Primary":"e1"},
+  "MediaStreams":[{"Type":"Video","Width":1920,"Height":1080,"VideoRangeType":"SDR"},{"Type":"Audio","Codec":"eac3","Channels":6}]},
+ {"Name":"Half Loop","Id":"je2","Type":"Episode","SeriesId":"js1","SeriesName":"Severance","ParentIndexNumber":1,"IndexNumber":2,"RunTimeTicks":33000000000,"UserData":{"Played":false,"PlaybackPositionTicks":6000000000,"LastPlayedDate":"2024-06-11T20:00:00Z"},"ImageTags":{},"ParentBackdropItemId":"js1","ParentBackdropImageTags":["sb"]},
+ {"Name":"In Perpetuity","Id":"je3","Type":"Episode","SeriesId":"js1","SeriesName":"Severance","ParentIndexNumber":1,"IndexNumber":3,"RunTimeTicks":33000000000,"UserData":{"Played":false,"PlaybackPositionTicks":0}}
+],"TotalRecordCount":3}

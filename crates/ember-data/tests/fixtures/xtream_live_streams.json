@@ -1,0 +1,3 @@
+[{"num":1,"name":"UK: Sky Sports F1 HD","stream_type":"live","stream_id":9001,"stream_icon":"http://logos/skyf1.png","epg_channel_id":"skyf1.uk","category_id":"10"},
+ {"num":2,"name":"UK: Sky Sports F1 SD","stream_type":"live","stream_id":9002,"stream_icon":"http://logos/skyf1.png","epg_channel_id":"skyf1.uk","category_id":"10"},
+ {"num":3,"name":"UK: BBC News","stream_type":"live","stream_id":9003,"stream_icon":"","epg_channel_id":"bbcnews.uk","category_id":"11"}]

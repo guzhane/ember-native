@@ -1,0 +1,62 @@
+Backport from mpv 0.42.0 (video/out/opengl/formats.{c,h}): add r/rg texture formats for ES 2.0
+with GL_EXT_texture_rg (and GL 2.1 with texture_rg).
+
+Without it, mpv 0.41 on ES 2.0 has no 2-component format but "la" (GL_LUMINANCE_ALPHA), while the
+EGL dma-buf interop imports NV12 chroma as DRM_FORMAT_GR88 (an RG texture; the interop already
+requires MPGL_CAP_TEX_RG). The "la" swizzle samples .ra, so Cr reads alpha = 1.0 and every
+V4L2-request (hwdec) frame is red on Panfrost / Mali-T720 (GLES 2.0). Software decode was fine.
+
+--- a/video/out/opengl/formats.c
++++ b/video/out/opengl/formats.c
+@@ -24,6 +24,15 @@
+     // Specifically not color-renderable.
+     {"rgb16",   GL_RGB16,    GL_RGB,             T_U16, F_TF | F_EXT16},
+ 
++    // GL 2.1 with GL_ARB/EXT_texture_rg, but without requiring FBOs or float
++    // textures (unlike F_GL2F). Upload/filtering only.
++    {"r8",      GL_R8,       GL_RED,             T_U8,  F_TF | F_GL2RG},
++    {"rg8",     GL_RG8,      GL_RG,              T_U8,  F_TF | F_GL2RG},
++
++    // ES2 with GL_EXT_texture_rg. ES2 requires unsized internal formats.
++    {"r",       GL_RED,      GL_RED,             T_U8,  F_TF | F_ES2RG},
++    {"rg",      GL_RG,       GL_RG,              T_U8,  F_TF | F_ES2RG},
++
+     // GL2 legacy. Ignores possibly present FBO extensions (no CF flag set).
+     {"l8",    GL_LUMINANCE8, GL_LUMINANCE,       T_U8,  F_TF | F_GL2},
+     {"la8", GL_LUMINANCE8_ALPHA8, GL_LUMINANCE_ALPHA, T_U8,  F_TF | F_GL2},
+@@ -104,7 +113,7 @@
+ // Return an or-ed combination of all F_ flags that apply.
+ int gl_format_feature_flags(GL *gl)
+ {
+-    return (gl->version == 210 ? F_GL2 : 0)
++    int flags = (gl->version == 210 ? F_GL2 : 0)
+          | (gl->version >= 300 ? F_GL3 : 0)
+          | (gl->es == 200 ? F_ES2 : 0)
+          | (gl->es >= 300 ? F_ES3 : 0)
+@@ -116,7 +125,15 @@
+             (gl->mpgl_caps & MPGL_CAP_ARB_FLOAT) &&
+             (gl->mpgl_caps & MPGL_CAP_TEX_RG) &&
+             (gl->mpgl_caps & MPGL_CAP_FB)) ? F_GL2F : 0)
++         | ((gl->version == 210 &&
++            (gl->mpgl_caps & MPGL_CAP_TEX_RG)) ? F_GL2RG : 0)
++         | ((gl->es == 200 &&
++            (gl->mpgl_caps & MPGL_CAP_TEX_RG)) ? F_ES2RG : 0)
+          | (gl->mpgl_caps & MPGL_CAP_APPLE_RGB_422 ? F_APPL : 0);
++    // F_GL2RG is a subset of F_GL2F; avoid duplicate format entries.
++    if (flags & F_GL2F)
++        flags &= ~F_GL2RG;
++    return flags;
+ }
+ 
+ int gl_format_type(const struct gl_format *format)
+--- a/video/out/opengl/formats.h
++++ b/video/out/opengl/formats.h
+@@ -25,6 +25,8 @@
+     F_EXTF16    = 1 << 6, // GL_EXT_color_buffer_half_float
+     F_GL2F      = 1 << 7, // GL2.1-only with texture_rg + texture_float + FBOs
+     F_APPL      = 1 << 8, // GL_APPLE_rgb_422
++    F_GL2RG     = 1 << 9, // GL2.1-only with texture_rg (no float/FBO requirement)
++    F_ES2RG     = 1 << 10, // ES2-only with GL_EXT_texture_rg
+ 
+     // Feature flags. They are additional and signal presence of features.
+     F_CR        = 1 << 16, // color-renderable

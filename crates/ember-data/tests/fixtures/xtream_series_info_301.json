@@ -1,0 +1,5 @@
+{"seasons":[{"season_number":1,"name":"Season 1"}],
+ "info":{"name":"EN - Dark (2017)","cover":"https://image.tmdb.org/t/p/w600_and_h900_bestv2/dark.jpg","plot":"Time travel in Winden.","cast":"Louis Hofmann, Lisa Vicari","director":"Baran bo Odar","genre":"Drama / Mystery","releaseDate":"2017-12-01","backdrop_path":["https://image.tmdb.org/t/p/w1280/darkbd.jpg"],"tmdb":"70523"},
+ "episodes":{"1":[
+   {"id":"3011","episode_num":1,"title":"Dark S01E01 - Secrets","container_extension":"mkv","info":{"movie_image":"https://image.tmdb.org/t/p/w300/e1.jpg","plot":"A boy vanishes.","duration_secs":3060,"video":{"width":1920,"height":1080},"audio":{"codec_name":"eac3","channels":6}},"season":1},
+   {"id":"3012","episode_num":2,"title":"Dark S01E02 - Lies","container_extension":"mkv","info":{"duration_secs":2700},"season":1}]}}

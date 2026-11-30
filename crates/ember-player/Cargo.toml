@@ -1,0 +1,25 @@
+[package]
+name = "ember-player"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+links = "mpv"
+
+[dependencies]
+libc = "0.2.191"
+
+[build-dependencies]
+pkg-config = "0.3.34"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# ember-play example: a winit window rendering through mpv_render_context.
+glow = "0.18"
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
+raw-window-handle = "0.6.2"
+winit = "0.30.13"
+
+[[example]]
+name = "ember-play"
+path = "examples/ember-play.rs"

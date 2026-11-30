@@ -1,0 +1,4 @@
+# /etc/sudoers.d/ember-power (tools/pi/install-service.sh). Settings -> Power in ember-app runs
+# `sudo -n systemctl reboot|poweroff` when plain systemctl is refused (no polkit on the image).
+# Exactly these commands, no password, nothing else.
+ember ALL=(root) NOPASSWD: /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff, /usr/bin/systemctl restart ember.service, /bin/systemctl reboot, /bin/systemctl poweroff, /bin/systemctl restart ember.service

@@ -1,0 +1,10 @@
+[package]
+name = "ember-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ember-core = { version = "0.1.0", path = "../ember-core" }
+fontdue = "0.9"
+glow = "0.18"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }

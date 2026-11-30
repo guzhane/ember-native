@@ -1,0 +1,18 @@
+# ember-native (tools/pi/install-service.sh -> /etc/udev/rules.d/71-ember.rules)
+#
+# Stable, board-agnostic names for what ember.service waits on. TAG+="systemd" makes systemd
+# create dev-ember-gpu.device / dev-ember-cec.device, which turn active only after udev has
+# processed the node (group/permissions set), so the app never races the coldplug.
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", TAG+="systemd", SYMLINK+="ember/gpu"
+SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", TAG+="systemd", SYMLINK+="ember/cec"
+
+# Let the video group write the HDMI connector's sysfs `status` (echo detect re-reads the EDID).
+# The app retries through it when 1080p is missing after its own forced probe (docs/pi-app.md);
+# without this only root can.
+ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*-HDMI-A-[0-9]*", RUN+="/bin/chgrp video /sys%p/status", RUN+="/bin/chmod g+w /sys%p/status"
+
+# The 2.4 GHz air-mouse (1915:1025) has a power key. logind powers the Pi off on KEY_POWER from any
+# input device tagged "power-switch" (70-power-switch.rules), and nothing can power the Pi back on
+# from a USB remote. Untag the remote so only the board's own power button shuts the Pi down;
+# ember-input maps the remote's power key to "projector off/on" instead.
+SUBSYSTEM=="input", ENV{ID_VENDOR_ID}=="1915", ENV{ID_MODEL_ID}=="1025", TAG-="power-switch"

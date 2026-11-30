@@ -1,0 +1,23 @@
+# Template drop-in for an extra service the owner adds next to ember, e.g. foo.service:
+#
+#   sudo install -D -m644 side-service.conf.example /etc/systemd/system/foo.service.d/ember-side.conf
+#   sudo systemctl disable foo.service              # drop it from multi-user.target
+#   sudo systemctl add-wants ember-side.target foo.service   # start it 30 s after boot instead
+#   sudo systemctl daemon-reload
+#
+# Undo: rm the drop-in, `systemctl remove-wants ember-side.target foo.service` (systemd >= 256)
+# or rm /etc/systemd/system/ember-side.target.wants/foo.service, re-enable foo, daemon-reload.
+[Unit]
+After=ember.service
+
+[Service]
+Slice=ember_side.slice
+Nice=10
+CPUWeight=20
+IOWeight=20
+IOSchedulingClass=idle
+# Per-service caps inside the slice's 256M; tune per service.
+MemoryHigh=96M
+MemoryMax=128M
+# Under memory pressure the kernel kills side services long before ember (-800).
+OOMScoreAdjust=500

@@ -1,0 +1,11 @@
+/target
+Cargo.lock
+*.db
+*.db-wal
+*.db-shm
+config.toml
+*.env
+trakt_token.json
+.cache/
+.DS_Store
+/build

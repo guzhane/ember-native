@@ -1,0 +1,71 @@
+# ember-native on the Pi console: DRM/KMS, the only thing on the display.
+# Installed by tools/pi/install-service.sh (disabled); enable with `install-service.sh --enable`.
+# docs/pi-boot.md explains every line.
+[Unit]
+Description=Ember media center (DRM/KMS)
+# Start as early as possible: NOT after basic.target / sysinit.target (those wait for zram ->
+# log2ram -> journald, ~5 s into userspace). The app only needs a writable root (~/.config/ember,
+# ~/.local/share/ember, ~/.cache), the GPU render node and the CEC node. Network, DNS, time sync
+# and sound come up while Home is already on screen; the app must cope with them arriving late.
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service systemd-journald.socket systemd-udevd.service
+# /dev/ember/gpu and /dev/ember/cec are udev symlinks tagged for systemd (71-ember.rules), so these
+# device units turn active once udev has created the node AND set its group. Wants (not Requires)
+# plus an 8 s device job timeout (dev-ember-*.device.d/ember.conf): a missing node delays the
+# start by at most 8 s instead of 90 s, and never blocks it.
+Wants=dev-ember-gpu.device dev-ember-cec.device
+After=dev-ember-gpu.device dev-ember-cec.device
+# Boot splash (ember-splash.service): the app waits on /run/ember-splash.hold before opening the
+# card, until the splash has dropped DRM master, so the app's open becomes master. Wants (not Requires): a failed
+# or missing splash never stops ember. Restarts pull it in again, which bridges the restart
+# with the logo instead of fbcon's black. The app's first frames draw the same logo and dots
+# (crates/ember-app/src/boot.rs); the splash exits once that frame has replaced its buffer.
+Wants=ember-splash.service
+After=ember-splash.service
+# Nothing else on tty1: when both are queued at boot, systemd starts the unit that declares the
+# conflict (ember) and drops getty@tty1. `systemctl stop ember` does not bring the getty back
+# (`systemctl start getty@tty1` does).
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+# DefaultDependencies=no drops these; put them back so shutdown stops the app cleanly first.
+Conflicts=shutdown.target
+Before=shutdown.target
+# Restart forever: the app exits when no sink is connected (soundbar/projector still off).
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=ember
+Group=ember
+SupplementaryGroups=video render input audio
+WorkingDirectory=~
+# libmpv lives in /opt/ember/lib: the binary's RUNPATH already points there (crates/ember-app/
+# build.rs). LD_LIBRARY_PATH is not needed; uncomment only for a binary built without it.
+#Environment=LD_LIBRARY_PATH=/opt/ember/lib
+# Lean Mesa (Panfrost only, no LLVM: ~48 MB less RSS; docs/pi-mesa.md), installed by
+# install-service.sh --mesa. The env file sets LD_LIBRARY_PATH, the glvnd EGL vendor and the GBM
+# backend dir. It overrides an Environment=LD_LIBRARY_PATH above. With "-", a Pi without
+# /opt/ember/mesa runs on the system Mesa instead of failing.
+EnvironmentFile=-/opt/ember/mesa/env
+# EDID: the boot-time read fails behind the soundbar (docs/phase0-pi.md). The app force-probes
+# the connector as DRM master and retries through sysfs `status`, which 71-ember.rules makes
+# writable for the video group. No ExecStartPre reprobe: it would only duplicate that.
+ExecStart=/opt/ember/bin/ember-app --drm
+# stdin is the debug command channel (key names, `shot`, `quit`); nothing feeds it here.
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ember
+Restart=always
+RestartSec=1
+TimeoutStopSec=5
+# Ember first: side services go in ember_side.slice with low weights (docs/pi-boot.md).
+Nice=-5
+CPUWeight=1000
+IOWeight=1000
+OOMScoreAdjust=-800
+# No NoNewPrivileges / sandboxing: Settings -> Power uses `sudo -n systemctl reboot|poweroff`
+# (no polkit on the image; /etc/sudoers.d/ember-power allows exactly those).
+
+[Install]
+WantedBy=multi-user.target

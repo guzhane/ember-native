@@ -1,0 +1,4 @@
+{"title":"Arrival","year":2016,"released":"2016-11-10","description":"A linguist works with the military to communicate with alien lifeforms.","runtime":116,"score":83,
+ "ratings":[{"source":"imdb","value":7.9,"score":79,"votes":800000},{"source":"tomatoes","value":94,"score":94},{"source":"popcorn","value":82,"score":82},{"source":"trakt","value":80}],
+ "genres":[{"id":1,"title":"Drama"},{"id":2,"title":"Science Fiction"}],"ids":{"imdb":"tt2543164","tmdb":329865},
+ "poster":"https://image.tmdb.org/t/p/original/arrival.jpg","backdrop":"https://image.tmdb.org/t/p/original/arrivalbd.jpg"}

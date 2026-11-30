@@ -1,0 +1,1662 @@
+//! UI queries. Everything here is a local read: no network, bounded work, plain structs out.
+
+use super::{now, Result, Store, DETAILS_TTL};
+use crate::model::*;
+use crate::people;
+use crate::text::{fileinfo_probe, fmt_runtime, genres_str, meta_line, tmdb_size, wall_poster};
+use rusqlite::{params, OptionalExtension, Row as SqlRow};
+use serde_json::Value;
+
+/// Cards in a home row (whole rows of 8 on a 1080p canvas).
+pub const ROW_MAX: usize = 16;
+/// Continue Watching length.
+pub const CONTINUE_MAX: usize = 20;
+/// History entries count as finished from this fraction on.
+pub const DONE: f64 = 0.92;
+
+fn frac(pos: i64, total: i64) -> f32 {
+    if total > 0 && pos > 0 {
+        (pos as f64 / total as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
+fn se(season: i32, episode: i32) -> String {
+    format!("S{season} · E{episode}")
+}
+
+fn left(pos: i64, total: i64) -> String {
+    if total <= 0 {
+        return String::new();
+    }
+    let mins = ((total - pos).max(0) + 59) / 60;
+    let r = fmt_runtime(mins);
+    if r.is_empty() {
+        r
+    } else {
+        format!("{r} left")
+    }
+}
+
+fn str_of(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn first_url(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .find_map(|x| x.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn split_genres(s: &str) -> Vec<String> {
+    s.split(['/', ',', '&'])
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+/// Extracted MDBList data (see [`crate::clients::mdblist::extract`]).
+struct Mdb {
+    ratings: Ratings,
+    runtime: i64,
+    genres: Vec<String>,
+    plot: String,
+    backdrop: String,
+    poster: String,
+}
+
+struct JfItem {
+    id: String,
+    kind: String,
+    title: String,
+    year: Option<i32>,
+    imdb: Option<String>,
+    tmdb: Option<String>,
+    overview: String,
+    genres: String,
+    runtime_secs: i64,
+    played: bool,
+    position_secs: i64,
+    season_count: i64,
+    poster: String,
+    backdrop: String,
+    logo: String,
+    fileinfo: String,
+    people: String,
+}
+
+const JF_COLS: &str =
+    "id, kind, title, year, imdb, tmdb, overview, genres, runtime_secs, played, position_secs, \
+                       season_count, poster, backdrop, logo, fileinfo, people";
+
+fn jf_item(r: &SqlRow) -> rusqlite::Result<JfItem> {
+    Ok(JfItem {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        title: r.get(2)?,
+        year: r.get(3)?,
+        imdb: r.get(4)?,
+        tmdb: r.get(5)?,
+        overview: r.get(6)?,
+        genres: r.get(7)?,
+        runtime_secs: r.get(8)?,
+        played: r.get(9)?,
+        position_secs: r.get(10)?,
+        season_count: r.get(11)?,
+        poster: r.get(12)?,
+        backdrop: r.get(13)?,
+        logo: r.get(14)?,
+        fileinfo: r.get(15)?,
+        people: r.get(16)?,
+    })
+}
+
+impl JfItem {
+    /// Jellyfin sets `Played` on a series once every episode is played.
+    fn watched(&self) -> bool {
+        self.played
+    }
+}
+
+#[derive(Clone)]
+struct JfEp {
+    id: String,
+    series_id: String,
+    series_name: String,
+    season: i32,
+    episode: i32,
+    title: String,
+    overview: String,
+    runtime_secs: i64,
+    played: bool,
+    position_secs: i64,
+    last_played: i64,
+    thumb: String,
+    fileinfo: String,
+}
+
+const JF_EP_COLS: &str = "id, series_id, series_name, season, episode, title, overview, runtime_secs, played, position_secs, \
+                          last_played, thumb, fileinfo";
+
+fn jf_ep(r: &SqlRow) -> rusqlite::Result<JfEp> {
+    Ok(JfEp {
+        id: r.get(0)?,
+        series_id: r.get(1)?,
+        series_name: r.get(2)?,
+        season: r.get(3)?,
+        episode: r.get(4)?,
+        title: r.get(5)?,
+        overview: r.get(6)?,
+        runtime_secs: r.get(7)?,
+        played: r.get(8)?,
+        position_secs: r.get(9)?,
+        last_played: r.get(10)?,
+        thumb: r.get(11)?,
+        fileinfo: r.get(12)?,
+    })
+}
+
+/// Ember's next-episode rule (`_pick_next`): the resume point, else the first unwatched after
+/// the most recently played watched episode, else the first unwatched. Specials are skipped.
+fn pick_next(eps: &[JfEp]) -> Option<&JfEp> {
+    let mut eps: Vec<&JfEp> = eps.iter().filter(|e| e.season > 0).collect();
+    eps.sort_by_key(|e| (e.season, e.episode));
+    if let Some(e) = eps
+        .iter()
+        .filter(|e| e.position_secs > 0 && !e.played)
+        .max_by_key(|e| e.last_played)
+    {
+        return Some(e);
+    }
+    let last = eps
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.played)
+        .max_by_key(|(i, e)| (e.last_played, *i))
+        .map(|(i, _)| i);
+    if let Some(i) = last {
+        if let Some(e) = eps[i + 1..].iter().find(|e| !e.played) {
+            return Some(e);
+        }
+    }
+    eps.into_iter().find(|e| !e.played)
+}
+
+struct TrexMovie {
+    title: String,
+    year: Option<i32>,
+    tmdb: Option<String>,
+    icon: String,
+    ext: String,
+}
+
+struct TrexShow {
+    series_id: i64,
+    title: String,
+    year: Option<i32>,
+    tmdb: Option<String>,
+    genre: String,
+    plot: String,
+    cover: String,
+    backdrop: String,
+}
+
+#[derive(Clone)]
+struct TrexEp {
+    id: String,
+    series_id: i64,
+    season: i32,
+    episode: i32,
+    title: String,
+    plot: String,
+    thumb: String,
+    duration_secs: i64,
+    ext: String,
+    fileinfo: String,
+}
+
+const TREX_EP_COLS: &str =
+    "id, series_id, season, episode, title, plot, thumb, duration_secs, ext, fileinfo";
+
+fn trex_ep(r: &SqlRow) -> rusqlite::Result<TrexEp> {
+    Ok(TrexEp {
+        id: r.get(0)?,
+        series_id: r.get(1)?,
+        season: r.get(2)?,
+        episode: r.get(3)?,
+        title: r.get(4)?,
+        plot: r.get(5)?,
+        thumb: r.get(6)?,
+        duration_secs: r.get(7)?,
+        ext: r.get(8)?,
+        fileinfo: r.get(9)?,
+    })
+}
+
+/// A Trex watch-history record.
+#[derive(Clone)]
+pub(crate) struct Hist {
+    pub kind: String,
+    pub id: String,
+    pub series_id: String,
+    pub season: i32,
+    pub episode: i32,
+    pub pos: i64,
+    pub total: i64,
+    pub finished: bool,
+    pub updated: i64,
+}
+
+fn hist(r: &SqlRow) -> rusqlite::Result<Hist> {
+    Ok(Hist {
+        kind: r.get(0)?,
+        id: r.get(1)?,
+        series_id: r.get(2)?,
+        season: r.get(3)?,
+        episode: r.get(4)?,
+        pos: r.get(5)?,
+        total: r.get(6)?,
+        finished: r.get(7)?,
+        updated: r.get(8)?,
+    })
+}
+
+const HIST_COLS: &str = "kind, id, series_id, season, episode, pos, total, finished, updated";
+
+impl Store {
+    // ------------------------------------------------------------------ lookups
+
+    fn jf(&self, id: &str) -> Result<Option<JfItem>> {
+        self.conn
+            .prepare_cached(&format!("SELECT {JF_COLS} FROM jellyfin_items WHERE id=?"))?
+            .query_row([id], jf_item)
+            .optional()
+    }
+
+    fn jf_eps(&self, series_id: &str) -> Result<Vec<JfEp>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {JF_EP_COLS} FROM jellyfin_episodes WHERE series_id=? ORDER BY season, episode"
+        ))?;
+        let rows = st.query_map([series_id], jf_ep)?;
+        rows.collect()
+    }
+
+    fn jf_episode(&self, id: &str) -> Result<Option<JfEp>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {JF_EP_COLS} FROM jellyfin_episodes WHERE id=?"
+            ))?
+            .query_row([id], jf_ep)
+            .optional()
+    }
+
+    fn trex_movie(&self, id: &str) -> Result<Option<TrexMovie>> {
+        let Ok(id) = id.parse::<i64>() else {
+            return Ok(None);
+        };
+        self.conn
+            .prepare_cached(
+                &self
+                    .g("SELECT title, year, tmdb, icon, ext FROM trex_movies WHERE stream_id=?")?,
+            )?
+            .query_row([id], |r| {
+                Ok(TrexMovie {
+                    title: r.get(0)?,
+                    year: r.get(1)?,
+                    tmdb: r.get(2)?,
+                    icon: r.get(3)?,
+                    ext: r.get(4)?,
+                })
+            })
+            .optional()
+    }
+
+    fn trex_show(&self, id: &str) -> Result<Option<TrexShow>> {
+        let Ok(id) = id.parse::<i64>() else {
+            return Ok(None);
+        };
+        self.conn
+            .prepare_cached(&self.g(
+                "SELECT series_id, title, year, tmdb, genre, plot, cover, backdrop FROM trex_series WHERE series_id=?",
+            )?)?
+            .query_row([id], |r| {
+                Ok(TrexShow {
+                    series_id: r.get(0)?,
+                    title: r.get(1)?,
+                    year: r.get(2)?,
+                    tmdb: r.get(3)?,
+                    genre: r.get(4)?,
+                    plot: r.get(5)?,
+                    cover: r.get(6)?,
+                    backdrop: r.get(7)?,
+                })
+            })
+            .optional()
+    }
+
+    fn trex_eps(&self, series_id: i64) -> Result<Vec<TrexEp>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {TREX_EP_COLS} FROM trex_episodes WHERE series_id=? ORDER BY season, episode"
+        ))?;
+        let rows = st.query_map([series_id], trex_ep)?;
+        rows.collect()
+    }
+
+    fn trex_episode(&self, id: &str) -> Result<Option<TrexEp>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {TREX_EP_COLS} FROM trex_episodes WHERE id=?"
+            ))?
+            .query_row([id], trex_ep)
+            .optional()
+    }
+
+    pub(crate) fn history(&self, kind: &str, id: &str) -> Result<Option<Hist>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {HIST_COLS} FROM watch_history WHERE kind=? AND id=?"
+            ))?
+            .query_row([kind, id], hist)
+            .optional()
+    }
+
+    pub(crate) fn all_history(&self) -> Result<Vec<Hist>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {HIST_COLS} FROM watch_history ORDER BY updated DESC"
+        ))?;
+        let rows = st.query_map([], hist)?;
+        rows.collect()
+    }
+
+    fn show_history(&self, series_id: &str) -> Result<Option<Hist>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {HIST_COLS} FROM watch_history WHERE kind='episode' AND series_id=? ORDER BY updated DESC LIMIT 1"
+            ))?
+            .query_row([series_id], hist)
+            .optional()
+    }
+
+    /// MDBList data for an item's ids, if cached and successful. Also says whether a lookup is due.
+    fn mdb(
+        &self,
+        kind: Kind,
+        imdb: Option<&str>,
+        tmdb: Option<&str>,
+    ) -> Result<(Option<Mdb>, bool)> {
+        let k = if kind == Kind::Movie { "movie" } else { "show" };
+        let mut keys = Vec::new();
+        if let Some(i) = imdb.filter(|i| i.starts_with("tt")) {
+            keys.push(format!("{k}:imdb:{i}"));
+        }
+        if let Some(t) = tmdb.filter(|t| !t.is_empty() && *t != "0") {
+            keys.push(format!("{k}:tmdb:{t}"));
+        }
+        if keys.is_empty() {
+            return Ok((None, false));
+        }
+        let mut due = true;
+        for key in &keys {
+            if let Some((fetched, status, data)) = self.mdblist_get(key)? {
+                if now() - fetched < DETAILS_TTL {
+                    due = false;
+                }
+                if status == 200 {
+                    if let Some(v) = data
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str::<Value>(d).ok())
+                    {
+                        let genres = v
+                            .get("genres")
+                            .and_then(|g| g.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        return Ok((
+                            Some(Mdb {
+                                ratings: Ratings {
+                                    imdb: str_of(&v, "imdb"),
+                                    rt: str_of(&v, "rt"),
+                                    aud: str_of(&v, "aud"),
+                                },
+                                runtime: v.get("runtime").and_then(|r| r.as_i64()).unwrap_or(0),
+                                genres,
+                                plot: str_of(&v, "plot"),
+                                backdrop: str_of(&v, "backdrop"),
+                                poster: str_of(&v, "poster"),
+                            }),
+                            due,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok((None, due))
+    }
+
+    fn logo_for(&self, item: &ItemRef) -> Result<String> {
+        Ok(self
+            .trakt_get(&format!("logo:{item}"))?
+            .map(|(_, u)| u)
+            .unwrap_or_default())
+    }
+
+    // ------------------------------------------------------------------ cards
+
+    /// A poster card for any item (home rows, My List). `None` when the item is gone.
+    pub fn card(&self, item: &ItemRef) -> Result<Option<Card>> {
+        let card = |title: String, year: Option<i32>, image: String, watched: bool| Card {
+            item: item.clone(),
+            title,
+            sub: String::new(),
+            year,
+            image,
+            progress: 0.0,
+            watched,
+            episode: None,
+        };
+        Ok(match (item.source, item.kind) {
+            (Source::Jellyfin, Kind::Movie | Kind::Show) => self.jf(&item.id)?.map(|j| {
+                let w = j.watched();
+                let mut c = card(j.title, j.year, self.art(&j.poster), w);
+                c.progress = if j.played {
+                    0.0
+                } else {
+                    frac(j.position_secs, j.runtime_secs)
+                };
+                c
+            }),
+            (Source::Trex, Kind::Movie) => self.trex_movie(&item.id)?.map(|m| {
+                let h = self.history("movie", &item.id).ok().flatten();
+                let mut c = card(
+                    m.title,
+                    m.year,
+                    self.art(&tmdb_size(&m.icon, "w342")),
+                    h.as_ref().is_some_and(|h| h.finished),
+                );
+                if let Some(h) = h.filter(|h| !h.finished) {
+                    c.progress = frac(h.pos, h.total);
+                }
+                c
+            }),
+            (Source::Trex, Kind::Show) => self.trex_show(&item.id)?.map(|s| {
+                card(
+                    s.title,
+                    s.year,
+                    self.art(&tmdb_size(&s.cover, "w342")),
+                    false,
+                )
+            }),
+            (Source::Jellyfin, Kind::Episode) => self.jf_episode(&item.id)?.map(|e| {
+                let mut c = card(e.series_name.clone(), None, self.art(&e.thumb), e.played);
+                c.sub = se(e.season, e.episode);
+                c.episode = Some((e.season, e.episode));
+                c
+            }),
+            (Source::Trex, Kind::Episode) => match self.trex_episode(&item.id)? {
+                Some(e) => {
+                    let show = self.trex_show(&e.series_id.to_string())?;
+                    let mut c = card(
+                        show.map(|s| s.title).unwrap_or_default(),
+                        None,
+                        self.art(&e.thumb),
+                        false,
+                    );
+                    c.sub = se(e.season, e.episode);
+                    c.episode = Some((e.season, e.episode));
+                    Some(c)
+                }
+                None => None,
+            },
+        })
+    }
+
+    // ------------------------------------------------------------------ home
+
+    /// Everything on Home: Spotlight, then the rows in the Kodi skin's order: My List,
+    /// Continue watching, Trending movies, Trending shows, New movies, New shows (the
+    /// nightly rows, Trex titles, at most 16 in whole rows of 8). Empty rows are left out.
+    /// Row ids: `my_list`, `continue`, `trex_movie_trend`, `trex_show_trend`,
+    /// `trex_movie_new`, `trex_show_new`; the `_trend` rows are ranked (#1, #2, …).
+    pub fn home(&self) -> Result<Home> {
+        let mut rows = Vec::new();
+        let ml = self.my_list()?;
+        if !ml.is_empty() {
+            rows.push(Row {
+                id: "my_list",
+                title: "My List".into(),
+                kind: RowKind::Poster,
+                items: ml,
+            });
+        }
+        let cw = self.continue_watching()?;
+        if !cw.is_empty() {
+            rows.push(Row {
+                id: "continue",
+                title: "Continue watching".into(),
+                kind: RowKind::Landscape,
+                items: cw,
+            });
+        }
+        for (id, kind, title) in [
+            ("trex_movie_trend", Kind::Movie, "Trending movies"),
+            ("trex_show_trend", Kind::Show, "Trending shows"),
+            ("trex_movie_new", Kind::Movie, "New movies"),
+            ("trex_show_new", Kind::Show, "New shows"),
+        ] {
+            let items = self.trex_row(id, kind)?;
+            if !items.is_empty() {
+                rows.push(Row {
+                    id,
+                    title: title.into(),
+                    kind: RowKind::Poster,
+                    items,
+                });
+            }
+        }
+        Ok(Home {
+            spotlight: self.spotlight()?,
+            rows,
+        })
+    }
+
+    /// Poster cards of a computed Trex row (`trex_{movie,show}_{new,trend}`); the New rows
+    /// fall back to the newest titles before the first sync has computed them.
+    fn trex_row(&self, row: &str, kind: Kind) -> Result<Vec<Card>> {
+        let mut refs = self.home_row(row)?;
+        if refs.is_empty() && row.ends_with("_new") {
+            refs = self.trex_newest(kind, ROW_MAX)?;
+        }
+        let mut items = Vec::new();
+        for r in &refs {
+            if let Some(mut c) = self.card(r)? {
+                c.image = self.art(&wall_poster(&c.image));
+                items.push(c);
+            }
+        }
+        Ok(items)
+    }
+
+    /// Spotlight slides (computed by sync from Trakt weekly most-watched, matched to Jellyfin
+    /// first, else Trex).
+    pub fn spotlight(&self) -> Result<Vec<Spot>> {
+        let mut out = Vec::new();
+        for item in self.home_row("spotlight")? {
+            if let Some(d) = self.details(&item)? {
+                out.push(Spot {
+                    item,
+                    title: d.title,
+                    meta: d.meta,
+                    ratings: d.ratings,
+                    fileinfo: d.fileinfo,
+                    plot: d.plot,
+                    backdrop: d.backdrop,
+                    logo: d.logo,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// My List, most recently added first.
+    pub fn my_list(&self) -> Result<Vec<Card>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT source, kind, id, title, poster, year FROM my_list ORDER BY added DESC",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i32>>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (s, k, id, title, poster, year) in rows {
+            let (Some(s), Some(k)) = (Source::parse(&s), Kind::parse(&k)) else {
+                continue;
+            };
+            let item = ItemRef::new(s, k, id);
+            // Prefer live data; fall back to what was saved (the item may have left the catalogue).
+            match self.card(&item)? {
+                Some(c) => out.push(c),
+                None => out.push(Card {
+                    item,
+                    title,
+                    sub: String::new(),
+                    year,
+                    image: self.art(&poster),
+                    progress: 0.0,
+                    watched: false,
+                    episode: None,
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Continue Watching: Jellyfin in-progress movies and next-up episodes merged with Trex
+    /// in-progress movies and next episodes from local history, newest activity first.
+    pub fn continue_watching(&self) -> Result<Vec<Card>> {
+        let mut out: Vec<(i64, Card)> = Vec::new();
+        // Jellyfin
+        let jrows: Vec<(String, String, i64)> = {
+            let mut st = self
+                .conn
+                .prepare_cached("SELECT item_id, kind, last_played FROM jellyfin_continue")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, kind, lp) in jrows {
+            if kind == "movie" {
+                if let Some(m) = self.jf(&id)? {
+                    if m.played {
+                        continue;
+                    }
+                    let img = if m.backdrop.is_empty() {
+                        &m.poster
+                    } else {
+                        &m.backdrop
+                    };
+                    out.push((
+                        lp,
+                        Card {
+                            item: ItemRef::jf(Kind::Movie, id),
+                            title: m.title,
+                            sub: left(m.position_secs, m.runtime_secs),
+                            year: m.year,
+                            image: self.art(img),
+                            progress: frac(m.position_secs, m.runtime_secs),
+                            watched: false,
+                            episode: None,
+                        },
+                    ));
+                }
+            } else if let Some(e) = self.jf_episode(&id)? {
+                if e.played {
+                    continue;
+                }
+                let img = if e.thumb.is_empty() {
+                    self.jf(&e.series_id)?
+                        .map(|s| s.backdrop)
+                        .unwrap_or_default()
+                } else {
+                    e.thumb.clone()
+                };
+                out.push((
+                    lp,
+                    Card {
+                        item: ItemRef::jf(Kind::Episode, id),
+                        title: e.series_name,
+                        sub: se(e.season, e.episode),
+                        year: None,
+                        image: self.art(&img),
+                        progress: frac(e.position_secs, e.runtime_secs),
+                        watched: false,
+                        episode: Some((e.season, e.episode)),
+                    },
+                ));
+            }
+        }
+        // Trex
+        for h in self.all_history()? {
+            if h.kind == "movie" {
+                if h.finished {
+                    continue;
+                }
+                let Some(m) = self.trex_movie(&h.id)? else {
+                    continue;
+                };
+                let bd = self.trex_backdrop("movie", &h.id)?;
+                let img = if bd.is_empty() {
+                    tmdb_size(&m.icon, "w342")
+                } else {
+                    bd
+                };
+                out.push((
+                    h.updated,
+                    Card {
+                        item: ItemRef::trex(Kind::Movie, h.id.clone()),
+                        title: m.title,
+                        sub: left(h.pos, h.total),
+                        year: m.year,
+                        image: self.art(&img),
+                        progress: frac(h.pos, h.total),
+                        watched: false,
+                        episode: None,
+                    },
+                ));
+            } else if h.kind == "episode" {
+                let Ok(sid) = h.series_id.parse::<i64>() else {
+                    continue;
+                };
+                let Some(show) = self.trex_show(&h.series_id)? else {
+                    continue;
+                };
+                let (ep, progress) = if h.finished {
+                    match self.trex_next_episode(sid, h.season, h.episode)? {
+                        Some(e) => (e, 0.0),
+                        None => continue,
+                    }
+                } else {
+                    match self.trex_episode(&h.id)? {
+                        Some(e) => (e, frac(h.pos, h.total)),
+                        None => (
+                            TrexEp {
+                                id: h.id.clone(),
+                                series_id: sid,
+                                season: h.season,
+                                episode: h.episode,
+                                title: String::new(),
+                                plot: String::new(),
+                                thumb: String::new(),
+                                duration_secs: h.total,
+                                ext: String::new(),
+                                fileinfo: String::new(),
+                            },
+                            frac(h.pos, h.total),
+                        ),
+                    }
+                };
+                let img = [
+                    ep.thumb.clone(),
+                    tmdb_size(&show.backdrop, "w780"),
+                    tmdb_size(&show.cover, "w342"),
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+                out.push((
+                    h.updated,
+                    Card {
+                        item: ItemRef::trex(Kind::Episode, ep.id.clone()),
+                        title: show.title,
+                        sub: se(ep.season, ep.episode),
+                        year: None,
+                        image: self.art(&img),
+                        progress,
+                        watched: false,
+                        episode: Some((ep.season, ep.episode)),
+                    },
+                ));
+            }
+        }
+        out.sort_by_key(|c| std::cmp::Reverse(c.0));
+        Ok(out.into_iter().map(|(_, c)| c).take(CONTINUE_MAX).collect())
+    }
+
+    fn trex_next_episode(&self, sid: i64, season: i32, episode: i32) -> Result<Option<TrexEp>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {TREX_EP_COLS} FROM trex_episodes WHERE series_id=?1 AND season > 0
+                 AND (season > ?2 OR (season = ?2 AND episode > ?3)) ORDER BY season, episode LIMIT 1"
+            ))?
+            .query_row(params![sid, season, episode], trex_ep)
+            .optional()
+    }
+
+    fn trex_backdrop(&self, kind: &str, id: &str) -> Result<String> {
+        Ok(match self.trex_details(kind, id)? {
+            Some((_, info)) => tmdb_size(&first_url(info.get("backdrop_path")), "w1280"),
+            None => String::new(),
+        })
+    }
+
+    // ------------------------------------------------------------------ Jellyfin page
+
+    /// Jellyfin poster wall (`Kind::Movie` or `Kind::Show`).
+    pub fn jellyfin_wall(&self, kind: Kind, sort: WallSort) -> Result<Vec<Card>> {
+        let order = match sort {
+            WallSort::Title => "sort_name COLLATE NOCASE",
+            WallSort::DateAdded => "date_added DESC, sort_name COLLATE NOCASE",
+            WallSort::Year => "year DESC, sort_name COLLATE NOCASE",
+        };
+        let k = if kind == Kind::Show { "show" } else { "movie" };
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {JF_COLS} FROM jellyfin_items WHERE kind=? ORDER BY {order}"
+        ))?;
+        let items = st
+            .query_map([k], jf_item)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(items
+            .into_iter()
+            .map(|j| Card {
+                item: ItemRef::jf(kind, j.id.clone()),
+                sub: String::new(),
+                year: j.year,
+                image: j.poster.clone(),
+                progress: if j.played {
+                    0.0
+                } else {
+                    frac(j.position_secs, j.runtime_secs)
+                },
+                watched: j.watched(),
+                episode: None,
+                title: j.title,
+            })
+            .collect())
+    }
+
+    // ------------------------------------------------------------------ Trex page
+
+    /// Default Trex view: the `New` and `Trending` rows for `kind` (Movie or Show).
+    pub fn trex_browse(&self, kind: Kind) -> Result<Vec<Row>> {
+        let k = if kind == Kind::Show { "show" } else { "movie" };
+        let mut rows = Vec::new();
+        for (id, row, title) in [
+            ("trex_new", format!("trex_{k}_new"), "New"),
+            ("trex_trending", format!("trex_{k}_trend"), "Trending"),
+        ] {
+            let items = self.trex_row(&row, kind)?;
+            if !items.is_empty() {
+                rows.push(Row {
+                    id,
+                    title: title.into(),
+                    kind: RowKind::Poster,
+                    items,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Newest non-CAM titles with a poster, one copy per title (fallback New row before the
+    /// first full sync has computed one).
+    pub fn trex_newest(&self, kind: Kind, limit: usize) -> Result<Vec<ItemRef>> {
+        let (sql, k) = if kind == Kind::Show {
+            ("SELECT series_id FROM trex_series WHERE canon=1 AND pref<2 AND cover!='' ORDER BY last_modified DESC LIMIT ?", Kind::Show)
+        } else {
+            ("SELECT stream_id FROM trex_movies WHERE canon=1 AND pref<2 AND icon!='' ORDER BY added DESC LIMIT ?", Kind::Movie)
+        };
+        let mut st = self.conn.prepare_cached(&self.g(sql)?)?;
+        let ids = st
+            .query_map([limit as i64], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids
+            .into_iter()
+            .map(|id| ItemRef::trex(k, id.to_string()))
+            .collect())
+    }
+
+    /// Category filter options, by name.
+    pub fn trex_categories(&self, kind: Kind) -> Result<Vec<Category>> {
+        let k = if kind == Kind::Show { "show" } else { "movie" };
+        let mut st = self.conn.prepare_cached(&self.g(
+            "SELECT id, name FROM trex_categories WHERE kind=? ORDER BY name COLLATE NOCASE",
+        )?)?;
+        let rows = st.query_map([k], |r| {
+            Ok(Category {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Year filter options, newest first.
+    pub fn trex_years(&self, kind: Kind) -> Result<Vec<i32>> {
+        let sql = if kind == Kind::Show {
+            "SELECT DISTINCT year FROM trex_series WHERE year IS NOT NULL ORDER BY year DESC"
+        } else {
+            "SELECT DISTINCT year FROM trex_movies WHERE year IS NOT NULL ORDER BY year DESC"
+        };
+        let mut st = self.conn.prepare_cached(&self.g(sql)?)?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    // ------------------------------------------------------------------ Live TV
+
+    fn channels(&self, sql: &str, arg: Option<&str>) -> Result<Vec<Channel>> {
+        let mut st = self.conn.prepare_cached(sql)?;
+        let map = |r: &SqlRow| -> rusqlite::Result<(Channel, String)> {
+            Ok((
+                Channel {
+                    stream_id: r.get(0)?,
+                    name: r.get(1)?,
+                    num: r.get(2)?,
+                    icon: r.get(3)?,
+                    picon: None,
+                    group_id: r.get(4)?,
+                    epg_id: r.get(5)?,
+                },
+                r.get(6)?,
+            ))
+        };
+        let rows = match arg {
+            Some(a) => st
+                .query_map([a], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => st
+                .query_map([], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(mut c, ckey)| {
+                c.picon = self.picon(&ckey);
+                c
+            })
+            .collect())
+    }
+
+    /// Favourite channels in row order.
+    pub fn live_favourites(&self) -> Result<Vec<Channel>> {
+        self.channels(
+            "SELECT c.stream_id, c.name, c.num, c.icon, c.group_id, c.epg_id, c.ckey FROM live_favourites f
+             JOIN live_channels c ON c.stream_id = f.stream_id ORDER BY f.pos",
+            None,
+        )
+    }
+
+    /// Channel groups with their channel count and up to two logos of distinct channels.
+    pub fn live_groups(&self) -> Result<Vec<LiveGroup>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT g.id, g.name, (SELECT COUNT(*) FROM live_channels c WHERE c.group_id = g.id) FROM live_groups g ORDER BY g.sort",
+        )?;
+        let groups = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut logo_st = self
+            .conn
+            .prepare_cached("SELECT ckey, icon FROM live_channels WHERE group_id=? AND icon != '' ORDER BY sort LIMIT 40")?;
+        let mut out = Vec::new();
+        for (id, name, count) in groups {
+            let mut logos: Vec<String> = Vec::new();
+            let mut seen: Vec<String> = Vec::new();
+            let rows = logo_st.query_map([&id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (ckey, icon) = row?;
+                if seen.contains(&ckey) || logos.contains(&icon) {
+                    continue;
+                }
+                seen.push(ckey.clone());
+                logos.push(self.picon(&ckey).unwrap_or(icon));
+                if logos.len() == 2 {
+                    break;
+                }
+            }
+            out.push(LiveGroup {
+                id,
+                name,
+                count: count as u32,
+                logos,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Channels of one group, in provider order.
+    pub fn live_channels(&self, group_id: &str) -> Result<Vec<Channel>> {
+        self.channels(
+            "SELECT stream_id, name, num, icon, group_id, epg_id, ckey FROM live_channels WHERE group_id=? ORDER BY sort",
+            Some(group_id),
+        )
+    }
+
+    // ------------------------------------------------------------------ Info
+
+    /// Info page data for a movie, show or episode; `None` when the item is unknown.
+    ///
+    /// Cast without a single photo (always so for Trex) is replaced by Trakt's people, and a
+    /// missing logo by Trakt's clearlogo, once [`crate::people::ensure`] has cached them;
+    /// until then (and when they are older than their TTL) the page is `stale`.
+    pub fn details(&self, item: &ItemRef) -> Result<Option<Details>> {
+        let in_list = self.in_my_list(item)?;
+        let logo_extra = self.logo_for(item)?;
+        let mut d = self.own_details(item)?;
+        if let Some(d) = d.as_mut() {
+            d.in_my_list = in_list;
+            let (want_people, want_logo) = trakt_wants(d);
+            if want_people {
+                let tp = people::cached_people(self, item);
+                if !tp.is_empty() {
+                    d.cast = tp;
+                }
+            }
+            if d.logo.is_empty() {
+                d.logo = self.art(&logo_extra);
+            }
+            d.stale |= (want_people && people::due(self, &people::people_key(item)))
+                || (want_logo && people::due(self, &people::logo_key(item)));
+        }
+        Ok(d)
+    }
+
+    /// Whether `item`'s Info page wants Trakt `(people, logo)`: its own cast has no photo,
+    /// or it has no logo of its own.
+    pub fn trakt_wants(&self, item: &ItemRef) -> Result<(bool, bool)> {
+        Ok(self
+            .own_details(item)?
+            .as_ref()
+            .map(trakt_wants)
+            .unwrap_or((false, false)))
+    }
+
+    /// Details from the item's own source only (no Trakt fill-ins).
+    fn own_details(&self, item: &ItemRef) -> Result<Option<Details>> {
+        match (item.source, item.kind) {
+            (Source::Jellyfin, Kind::Movie | Kind::Show) => self.jf_details(item),
+            (Source::Jellyfin, Kind::Episode) => self.jf_episode_details(item),
+            (Source::Trex, Kind::Movie) => self.trex_movie_details(item),
+            (Source::Trex, Kind::Show) => self.trex_show_details(item),
+            (Source::Trex, Kind::Episode) => self.trex_episode_details(item),
+        }
+    }
+
+    fn base_details(item: &ItemRef, title: String, year: Option<i32>) -> Details {
+        Details {
+            item: item.clone(),
+            title,
+            year,
+            runtime_mins: 0,
+            genres: String::new(),
+            meta: String::new(),
+            ratings: Ratings::default(),
+            fileinfo: String::new(),
+            plot: String::new(),
+            poster: String::new(),
+            backdrop: String::new(),
+            logo: String::new(),
+            watched: false,
+            resume_secs: 0,
+            progress: 0.0,
+            in_my_list: false,
+            play_label: "Play".into(),
+            play: Some(item.clone()),
+            seasons: Vec::new(),
+            cast: Vec::new(),
+            imdb: None,
+            tmdb: None,
+            stale: false,
+        }
+    }
+
+    fn jf_details(&self, item: &ItemRef) -> Result<Option<Details>> {
+        let Some(j) = self.jf(&item.id)? else {
+            return Ok(None);
+        };
+        let (md, md_due) = self.mdb(item.kind, j.imdb.as_deref(), j.tmdb.as_deref())?;
+        let mut d = Store::base_details(item, j.title.clone(), j.year);
+        let year = j.year.map(|y| y.to_string()).unwrap_or_default();
+        d.genres = genres_str(&split_genres(&j.genres), 2);
+        d.plot = j.overview.clone();
+        d.poster = self.art(&j.poster);
+        d.backdrop = self.art(&j.backdrop);
+        d.logo = self.art(&j.logo);
+        d.fileinfo = j.fileinfo.clone();
+        d.imdb = j.imdb.clone();
+        d.tmdb = j.tmdb.clone();
+        d.stale = md_due;
+        d.cast = serde_json::from_str::<Vec<Value>>(&j.people)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| Person {
+                name: str_of(p, "name"),
+                role: str_of(p, "role"),
+                image: str_of(p, "image"),
+            })
+            .filter(|p| !p.name.is_empty())
+            .collect();
+        if let Some(md) = &md {
+            d.ratings = md.ratings.clone();
+            if d.plot.is_empty() {
+                d.plot = md.plot.clone();
+            }
+        }
+        if j.kind == "show" {
+            let eps = self.jf_eps(&j.id)?;
+            let mut seasons: Vec<i32> = eps.iter().map(|e| e.season).filter(|s| *s > 0).collect();
+            seasons.dedup();
+            let n = if seasons.is_empty() {
+                j.season_count as usize
+            } else {
+                seasons.len()
+            };
+            let ns = if n == 0 {
+                String::new()
+            } else {
+                format!("{n} season{}", if n == 1 { "" } else { "s" })
+            };
+            d.meta = meta_line(&[&year, &ns, &d.genres]);
+            d.seasons = seasons;
+            d.watched = j.played
+                || (!eps.is_empty() && eps.iter().filter(|e| e.season > 0).all(|e| e.played));
+            match pick_next(&eps) {
+                Some(e) => {
+                    let verb = if e.position_secs > 0 {
+                        "Resume"
+                    } else {
+                        "Play"
+                    };
+                    d.play_label = format!("{verb} S{} · E{}", e.season, e.episode);
+                    d.play = Some(ItemRef::jf(Kind::Episode, e.id.clone()));
+                    d.resume_secs = e.position_secs;
+                    d.progress = frac(e.position_secs, e.runtime_secs);
+                    if !e.fileinfo.is_empty() {
+                        d.fileinfo = e.fileinfo.clone();
+                    }
+                }
+                None => {
+                    d.play = eps
+                        .iter()
+                        .find(|e| e.season > 0)
+                        .map(|e| ItemRef::jf(Kind::Episode, e.id.clone()));
+                }
+            }
+        } else {
+            d.runtime_mins = (j.runtime_secs + 30) / 60;
+            d.meta = meta_line(&[&year, &fmt_runtime(d.runtime_mins), &d.genres]);
+            d.watched = j.played;
+            if j.position_secs > 0 && !j.played {
+                d.play_label = "Resume".into();
+                d.resume_secs = j.position_secs;
+                d.progress = frac(j.position_secs, j.runtime_secs);
+            }
+        }
+        Ok(Some(d))
+    }
+
+    fn jf_episode_details(&self, item: &ItemRef) -> Result<Option<Details>> {
+        let Some(e) = self.jf_episode(&item.id)? else {
+            return Ok(None);
+        };
+        let show = self.jf(&e.series_id)?;
+        let mut d = Store::base_details(item, e.title.clone(), show.as_ref().and_then(|s| s.year));
+        d.runtime_mins = (e.runtime_secs + 30) / 60;
+        d.meta = meta_line(&[&se(e.season, e.episode), &fmt_runtime(d.runtime_mins)]);
+        d.plot = e.overview.clone();
+        d.fileinfo = e.fileinfo.clone();
+        d.watched = e.played;
+        d.poster = self.art(&e.thumb);
+        if let Some(s) = show {
+            d.backdrop = self.art(&s.backdrop);
+            d.logo = self.art(&s.logo);
+        }
+        if e.position_secs > 0 && !e.played {
+            d.play_label = "Resume".into();
+            d.resume_secs = e.position_secs;
+            d.progress = frac(e.position_secs, e.runtime_secs);
+        }
+        Ok(Some(d))
+    }
+
+    fn trex_movie_details(&self, item: &ItemRef) -> Result<Option<Details>> {
+        let Some(m) = self.trex_movie(&item.id)? else {
+            return Ok(None);
+        };
+        let info = self.trex_details("movie", &item.id)?;
+        let details_due = info.as_ref().is_none_or(|(f, _)| now() - f >= DETAILS_TTL);
+        let info = info.map(|(_, v)| v).unwrap_or(Value::Null);
+        let imdb = Some(str_of(&info, "imdb_id")).filter(|s| s.starts_with("tt"));
+        let tmdb = m
+            .tmdb
+            .clone()
+            .or_else(|| Some(str_of(&info, "tmdb_id")).filter(|s| !s.is_empty() && s != "0"));
+        let (md, md_due) = self.mdb(Kind::Movie, imdb.as_deref(), tmdb.as_deref())?;
+        let mut d = Store::base_details(item, m.title.clone(), m.year);
+        let year = m.year.map(|y| y.to_string()).unwrap_or_default();
+        let md_genres = md.as_ref().map(|x| x.genres.clone()).unwrap_or_default();
+        d.genres = if md_genres.is_empty() {
+            genres_str(&split_genres(&str_of(&info, "genre")), 2)
+        } else {
+            genres_str(&md_genres, 2)
+        };
+        let info_runtime = info
+            .get("duration_secs")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        d.runtime_mins = md
+            .as_ref()
+            .map(|x| x.runtime)
+            .filter(|r| *r > 0)
+            .unwrap_or((info_runtime + 30) / 60);
+        d.meta = meta_line(&[&year, &fmt_runtime(d.runtime_mins), &d.genres]);
+        d.plot = md
+            .as_ref()
+            .map(|x| x.plot.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| {
+                let p = str_of(&info, "plot");
+                if p.is_empty() {
+                    str_of(&info, "description")
+                } else {
+                    p
+                }
+            });
+        d.fileinfo = fileinfo_probe(&info);
+        let bd = md
+            .as_ref()
+            .map(|x| x.backdrop.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| first_url(info.get("backdrop_path")));
+        d.backdrop = self.art(&tmdb_size(&bd, "w1280"));
+        let poster = if m.icon.is_empty() {
+            md.as_ref().map(|x| x.poster.clone()).unwrap_or_default()
+        } else {
+            m.icon.clone()
+        };
+        d.poster = self.art(&tmdb_size(&poster, "w342"));
+        d.cast = trex_cast(&info);
+        if let Some(md) = md {
+            d.ratings = md.ratings;
+        }
+        d.imdb = imdb;
+        d.tmdb = tmdb;
+        d.stale = details_due || md_due;
+        if let Some(h) = self.history("movie", &item.id)? {
+            d.watched = h.finished;
+            if !h.finished && h.pos > 0 {
+                d.play_label = "Resume".into();
+                d.resume_secs = h.pos;
+                d.progress = frac(h.pos, h.total);
+            }
+        }
+        Ok(Some(d))
+    }
+
+    fn trex_show_details(&self, item: &ItemRef) -> Result<Option<Details>> {
+        let Some(s) = self.trex_show(&item.id)? else {
+            return Ok(None);
+        };
+        let info = self.trex_details("show", &item.id)?;
+        let details_due = info.as_ref().is_none_or(|(f, _)| now() - f >= DETAILS_TTL);
+        let info = info.map(|(_, v)| v).unwrap_or(Value::Null);
+        let (md, md_due) = self.mdb(Kind::Show, None, s.tmdb.as_deref())?;
+        let eps = self.trex_eps(s.series_id)?;
+        let mut d = Store::base_details(item, s.title.clone(), s.year);
+        let year = s.year.map(|y| y.to_string()).unwrap_or_default();
+        let mut seasons: Vec<i32> = eps.iter().map(|e| e.season).filter(|n| *n > 0).collect();
+        seasons.dedup();
+        let n = seasons.len();
+        let ns = if n == 0 {
+            String::new()
+        } else {
+            format!("{n} season{}", if n == 1 { "" } else { "s" })
+        };
+        let md_genres = md.as_ref().map(|x| x.genres.clone()).unwrap_or_default();
+        d.genres = if md_genres.is_empty() {
+            genres_str(&split_genres(&s.genre), 2)
+        } else {
+            genres_str(&md_genres, 2)
+        };
+        d.meta = meta_line(&[&year, &ns, &d.genres]);
+        d.seasons = seasons;
+        d.plot = md
+            .as_ref()
+            .map(|x| x.plot.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| {
+                if s.plot.is_empty() {
+                    str_of(&info, "plot")
+                } else {
+                    s.plot.clone()
+                }
+            });
+        let bd = md
+            .as_ref()
+            .map(|x| x.backdrop.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| {
+                if s.backdrop.is_empty() {
+                    first_url(info.get("backdrop_path"))
+                } else {
+                    s.backdrop.clone()
+                }
+            });
+        d.backdrop = self.art(&tmdb_size(&bd, "w1280"));
+        d.poster = self.art(&tmdb_size(&s.cover, "w342"));
+        d.cast = trex_cast(&info);
+        if let Some(md) = md {
+            d.ratings = md.ratings;
+        }
+        d.tmdb = s.tmdb.clone();
+        d.stale = details_due || md_due;
+        // Play target: unfinished history episode, else the one after a finished one, else S1E1.
+        let h = self.show_history(&item.id)?;
+        let target = match &h {
+            Some(h) if !h.finished => eps
+                .iter()
+                .find(|e| e.id == h.id)
+                .cloned()
+                .map(|e| (e, h.pos, h.total)),
+            Some(h) => self
+                .trex_next_episode(s.series_id, h.season, h.episode)?
+                .map(|e| (e, 0, 0)),
+            None => eps
+                .iter()
+                .find(|e| e.season > 0)
+                .cloned()
+                .map(|e| (e, 0, 0)),
+        };
+        d.watched = matches!(&h, Some(h) if h.finished) && target.is_none();
+        match target {
+            Some((e, pos, total)) => {
+                let verb = if pos > 0 { "Resume" } else { "Play" };
+                d.play_label = format!("{verb} S{} · E{}", e.season, e.episode);
+                d.resume_secs = pos;
+                d.progress = frac(pos, total);
+                if !e.fileinfo.is_empty() {
+                    d.fileinfo = e.fileinfo.clone();
+                }
+                d.play = Some(ItemRef::trex(Kind::Episode, e.id));
+            }
+            None => d.play = None,
+        }
+        Ok(Some(d))
+    }
+
+    fn trex_episode_details(&self, item: &ItemRef) -> Result<Option<Details>> {
+        let Some(e) = self.trex_episode(&item.id)? else {
+            return Ok(None);
+        };
+        let show = self.trex_show(&e.series_id.to_string())?;
+        let mut d = Store::base_details(item, e.title.clone(), show.as_ref().and_then(|s| s.year));
+        d.runtime_mins = (e.duration_secs + 30) / 60;
+        d.meta = meta_line(&[&se(e.season, e.episode), &fmt_runtime(d.runtime_mins)]);
+        d.plot = e.plot.clone();
+        d.fileinfo = e.fileinfo.clone();
+        d.poster = self.art(&e.thumb);
+        if let Some(s) = show {
+            d.backdrop = self.art(&tmdb_size(&s.backdrop, "w1280"));
+        }
+        if let Some(h) = self.history("episode", &item.id)? {
+            d.watched = h.finished;
+            if !h.finished && h.pos > 0 {
+                d.play_label = "Resume".into();
+                d.resume_secs = h.pos;
+                d.progress = frac(h.pos, h.total);
+            }
+        }
+        Ok(Some(d))
+    }
+
+    /// Season numbers of a show (specials last-free: season 0 is left out).
+    pub fn seasons(&self, show: &ItemRef) -> Result<Vec<i32>> {
+        let (sql, id): (&str, rusqlite::types::Value) = match show.source {
+            Source::Jellyfin => (
+                "SELECT DISTINCT season FROM jellyfin_episodes WHERE series_id=? AND season > 0 ORDER BY season",
+                show.id.clone().into(),
+            ),
+            Source::Trex => (
+                "SELECT DISTINCT season FROM trex_episodes WHERE series_id=? AND season > 0 ORDER BY season",
+                show.id.parse::<i64>().unwrap_or(-1).into(),
+            ),
+        };
+        let mut st = self.conn.prepare_cached(sql)?;
+        let rows = st.query_map([id], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Episodes of one season, in order. For Trex shows, episodes before the latest one in the
+    /// local history count as watched (history keeps only the latest episode per show).
+    pub fn episodes(&self, show: &ItemRef, season: i32) -> Result<Vec<Episode>> {
+        match show.source {
+            Source::Jellyfin => Ok(self
+                .jf_eps(&show.id)?
+                .into_iter()
+                .filter(|e| e.season == season)
+                .map(|e| Episode {
+                    item: ItemRef::jf(Kind::Episode, e.id.clone()),
+                    season: e.season,
+                    episode: e.episode,
+                    title: e.title,
+                    plot: e.overview,
+                    thumb: self.art(&e.thumb),
+                    duration_secs: e.runtime_secs,
+                    watched: e.played,
+                    resume_secs: if e.played { 0 } else { e.position_secs },
+                    progress: if e.played {
+                        0.0
+                    } else {
+                        frac(e.position_secs, e.runtime_secs)
+                    },
+                    fileinfo: e.fileinfo,
+                })
+                .collect()),
+            Source::Trex => {
+                let Ok(sid) = show.id.parse::<i64>() else {
+                    return Ok(Vec::new());
+                };
+                let h = self.show_history(&show.id)?;
+                Ok(self
+                    .trex_eps(sid)?
+                    .into_iter()
+                    .filter(|e| e.season == season)
+                    .map(|e| {
+                        let (mut watched, mut pos, mut total) = (false, 0, 0);
+                        if let Some(h) = &h {
+                            if h.id == e.id {
+                                watched = h.finished;
+                                if !h.finished {
+                                    (pos, total) = (h.pos, h.total);
+                                }
+                            } else if (e.season, e.episode) < (h.season, h.episode) {
+                                watched = true;
+                            }
+                        }
+                        Episode {
+                            item: ItemRef::trex(Kind::Episode, e.id.clone()),
+                            season: e.season,
+                            episode: e.episode,
+                            title: e.title,
+                            plot: e.plot,
+                            thumb: self.art(&e.thumb),
+                            duration_secs: e.duration_secs,
+                            watched,
+                            resume_secs: pos,
+                            progress: frac(pos, total),
+                            fileinfo: e.fileinfo,
+                        }
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// What Play starts for `item` (a show resolves to its next episode).
+    pub fn play_target(&self, item: &ItemRef) -> Result<Option<PlayTarget>> {
+        let item = if item.kind == Kind::Show {
+            match self.details(item)?.and_then(|d| d.play) {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        } else {
+            item.clone()
+        };
+        Ok(match (item.source, item.kind) {
+            (Source::Jellyfin, Kind::Movie) => self.jf(&item.id)?.map(|j| PlayTarget {
+                resume_secs: if j.played { 0 } else { j.position_secs },
+                duration_secs: j.runtime_secs,
+                title: j.title,
+                ext: String::new(),
+                item: item.clone(),
+            }),
+            (Source::Jellyfin, _) => self.jf_episode(&item.id)?.map(|e| PlayTarget {
+                resume_secs: if e.played { 0 } else { e.position_secs },
+                duration_secs: e.runtime_secs,
+                title: format!("{} {}", e.series_name, se(e.season, e.episode)),
+                ext: String::new(),
+                item: item.clone(),
+            }),
+            (Source::Trex, Kind::Movie) => match self.trex_movie(&item.id)? {
+                Some(m) => {
+                    let h = self.history("movie", &item.id)?;
+                    Some(PlayTarget {
+                        resume_secs: h
+                            .as_ref()
+                            .filter(|h| !h.finished)
+                            .map(|h| h.pos)
+                            .unwrap_or(0),
+                        duration_secs: h.as_ref().map(|h| h.total).unwrap_or(0),
+                        title: m.title,
+                        ext: m.ext,
+                        item: item.clone(),
+                    })
+                }
+                None => None,
+            },
+            (Source::Trex, _) => match self.trex_episode(&item.id)? {
+                Some(e) => {
+                    let h = self.history("episode", &item.id)?;
+                    let show = self
+                        .trex_show(&e.series_id.to_string())?
+                        .map(|s| s.title)
+                        .unwrap_or_default();
+                    Some(PlayTarget {
+                        resume_secs: h
+                            .as_ref()
+                            .filter(|h| !h.finished)
+                            .map(|h| h.pos)
+                            .unwrap_or(0),
+                        duration_secs: e.duration_secs,
+                        title: format!("{show} {}", se(e.season, e.episode)),
+                        ext: e.ext,
+                        item: item.clone(),
+                    })
+                }
+                None => None,
+            },
+        })
+    }
+
+    /// True when `item` is in My List.
+    pub fn in_my_list(&self, item: &ItemRef) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM my_list WHERE source=? AND kind=? AND id=?")?
+            .query_row([item.source.as_str(), item.kind.as_str(), &item.id], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some())
+    }
+}
+
+fn trakt_wants(d: &Details) -> (bool, bool) {
+    if d.item.kind == Kind::Episode {
+        return (false, false);
+    }
+    (
+        !d.cast.iter().any(|p| !p.image.is_empty()),
+        d.logo.is_empty(),
+    )
+}
+
+/// Cast from a provider info object: `cast` / `actors` (comma separated) and `director`.
+fn trex_cast(info: &Value) -> Vec<Person> {
+    let mut out = Vec::new();
+    let cast = {
+        let c = str_of(info, "cast");
+        if c.is_empty() {
+            str_of(info, "actors")
+        } else {
+            c
+        }
+    };
+    for name in cast
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .take(20)
+    {
+        out.push(Person {
+            name: name.into(),
+            role: String::new(),
+            image: String::new(),
+        });
+    }
+    for name in str_of(info, "director")
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .take(3)
+    {
+        out.push(Person {
+            name: name.into(),
+            role: "Director".into(),
+            image: String::new(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(id: &str, s: i32, e: i32, played: bool, pos: i64, lp: i64) -> JfEp {
+        JfEp {
+            id: id.into(),
+            series_id: "s".into(),
+            series_name: String::new(),
+            season: s,
+            episode: e,
+            title: String::new(),
+            overview: String::new(),
+            runtime_secs: 1000,
+            played,
+            position_secs: pos,
+            last_played: lp,
+            thumb: String::new(),
+            fileinfo: String::new(),
+        }
+    }
+
+    #[test]
+    fn pick_next_rules() {
+        // resume point wins
+        let eps = vec![
+            ep("a", 1, 1, true, 0, 5),
+            ep("b", 1, 2, false, 100, 6),
+            ep("c", 1, 3, false, 0, 0),
+        ];
+        assert_eq!(pick_next(&eps).unwrap().id, "b");
+        // first unwatched after the most recently played watched one
+        let eps = vec![
+            ep("a", 1, 1, true, 0, 9),
+            ep("b", 1, 2, false, 0, 0),
+            ep("c", 1, 3, true, 0, 2),
+            ep("d", 1, 4, false, 0, 0),
+        ];
+        assert_eq!(pick_next(&eps).unwrap().id, "b");
+        // specials skipped, all watched -> none
+        let eps = vec![ep("x", 0, 1, false, 0, 0), ep("a", 1, 1, true, 0, 1)];
+        assert!(pick_next(&eps).is_none());
+        // nothing watched -> first
+        let eps = vec![ep("b", 1, 2, false, 0, 0), ep("a", 1, 1, false, 0, 0)];
+        assert_eq!(pick_next(&eps).unwrap().id, "a");
+    }
+
+    #[test]
+    fn captions() {
+        assert_eq!(left(600, 6000), "1h 30m left");
+        assert_eq!(left(0, 0), "");
+        assert_eq!(se(1, 7), "S1 · E7");
+    }
+}

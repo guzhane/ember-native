@@ -1,0 +1,4 @@
+{"Items":[
+ {"Name":"Arrival","SortName":"arrival","Id":"jm1","Type":"Movie","ProductionYear":2016,"RunTimeTicks":69600000000,"ProviderIds":{"Imdb":"tt2543164"},"UserData":{"PlaybackPositionTicks":12000000000,"Played":false,"LastPlayedDate":"2024-06-01T20:00:00Z"},"ImageTags":{"Primary":"p1"},"BackdropImageTags":["b1"]},
+ {"Name":"Half Loop","Id":"je2","Type":"Episode","SeriesId":"js1","SeriesName":"Severance","ParentIndexNumber":1,"IndexNumber":2,"RunTimeTicks":33000000000,"UserData":{"Played":false,"PlaybackPositionTicks":6000000000,"LastPlayedDate":"2024-06-11T20:00:00Z"}}
+],"TotalRecordCount":2}

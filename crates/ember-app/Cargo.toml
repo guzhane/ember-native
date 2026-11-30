@@ -1,0 +1,27 @@
+[package]
+name = "ember-app"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+ember-core = { version = "0.1.0", path = "../ember-core" }
+ember-render = { version = "0.1.0", path = "../ember-render" }
+ember-ui = { version = "0.1.0", path = "../ember-ui" }
+ember-data = { version = "0.1.0", path = "../ember-data" }
+ember-player = { version = "0.1.0", path = "../ember-player" }
+ember-sfx = { version = "0.1.0", path = "../ember-sfx" }
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
+libc = "0.2.191"
+raw-window-handle = "0.6.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+winit = "0.30.13"
+
+# The Pi backend: KMS atomic modesetting + GBM scanout buffers (EGL comes through glutin),
+# and the remotes (evdev + HDMI-CEC).
+[target.'cfg(target_os = "linux")'.dependencies]
+drm = "0.14"
+gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
+ember-input = { version = "0.1.0", path = "../ember-input" }

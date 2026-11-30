@@ -1,0 +1,14 @@
+# Low-priority box for optional side services (sync helpers, exporters, ...): they yield CPU,
+# I/O and memory to ember.service. See docs/pi-boot.md "Side services".
+# No dash in the name on purpose: "ember-side.slice" would nest under an implicit ember.slice and
+# its weights would compete with nothing. This one sits next to system.slice.
+[Unit]
+Description=Ember side services (low priority)
+Before=slices.target
+
+[Slice]
+CPUWeight=20
+IOWeight=20
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=256

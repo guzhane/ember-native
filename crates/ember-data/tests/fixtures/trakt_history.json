@@ -1,0 +1,2 @@
+[{"id":1,"watched_at":"2024-07-01T20:00:00.000Z","action":"watch","type":"movie","movie":{"title":"Inception","year":2010,"ids":{"trakt":16662,"slug":"inception-2010","imdb":"tt1375666","tmdb":27205}}},
+ {"id":2,"watched_at":"2024-06-01T20:00:00.000Z","action":"watch","type":"episode","episode":{"season":1,"number":1,"title":"x","ids":{"trakt":9}},"show":{"title":"Severance","year":2022,"ids":{"trakt":4,"imdb":"tt11280740","tmdb":95396}}}]

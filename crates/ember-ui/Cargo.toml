@@ -1,0 +1,16 @@
+[package]
+name = "ember-ui"
+version.workspace = true
+edition.workspace = true
+
+# V1 screens (SPEC §5.2-5.7) as self-contained `Screen`s with their own view models and
+# sample data. ember-app hosts them; `examples/gallery.rs` renders any one of them alone.
+[dependencies]
+ember-core = { version = "0.1.0", path = "../ember-core" }
+ember-render = { version = "0.1.0", path = "../ember-render" }
+
+[dev-dependencies]
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
+raw-window-handle = "0.6.2"
+winit = "0.30.13"

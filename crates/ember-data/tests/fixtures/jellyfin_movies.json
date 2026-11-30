@@ -1,0 +1,10 @@
+{"Items":[
+ {"Name":"Arrival","SortName":"arrival","Id":"jm1","Type":"Movie","ProductionYear":2016,"RunTimeTicks":69600000000,"Overview":"Linguist meets aliens.","Genres":["Drama","Science Fiction","Mystery"],"CommunityRating":7.6,"DateCreated":"2024-05-01T12:00:00.0000000Z",
+  "ProviderIds":{"Imdb":"tt2543164","Tmdb":"329865"},
+  "UserData":{"PlaybackPositionTicks":12000000000,"PlayCount":0,"IsFavorite":false,"Played":false,"LastPlayedDate":"2024-06-01T20:00:00.0000000Z"},
+  "ImageTags":{"Primary":"p1","Logo":"l1"},"BackdropImageTags":["b1"],
+  "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"Height":2160,"VideoRange":"HDR","VideoRangeType":"HDR10"},{"Type":"Audio","Codec":"truehd","Channels":8,"Profile":"Dolby TrueHD + Dolby Atmos"},{"Type":"Audio","Codec":"ac3","Channels":6}],
+  "People":[{"Name":"Amy Adams","Id":"p9","Role":"Louise Banks","Type":"Actor","PrimaryImageTag":"pt"},{"Name":"Denis Villeneuve","Id":"p8","Type":"Director"},{"Name":"Someone","Id":"p7","Type":"Producer"}]},
+ {"Name":"Heat","SortName":"heat","Id":"jm2","Type":"Movie","ProductionYear":1995,"RunTimeTicks":102000000000,"DateCreated":"2023-01-01T00:00:00Z","ProviderIds":{"Imdb":"tt0113277","Tmdb":"949"},
+  "UserData":{"PlaybackPositionTicks":0,"PlayCount":2,"Played":true,"LastPlayedDate":"2024-01-05T21:00:00Z"},"ImageTags":{"Primary":"p2"},"BackdropImageTags":[]}
+],"TotalRecordCount":2,"StartIndex":0}

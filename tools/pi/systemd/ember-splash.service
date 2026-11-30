@@ -1,0 +1,31 @@
+# Boot splash: the Ember logo + loading dots from early boot until ember-app's first frame.
+# Installed by tools/pi/install-service.sh; pulled in by ember.service (Wants=), so it only runs
+# when ember does. docs/pi-boot.md ("Boot splash") explains the handoff.
+[Unit]
+Description=Ember boot splash (KMS)
+# As early as possible: the display card (sun4i-drm, built in) exists before init runs, and the
+# binary needs nothing else (no /home, no network, no udev groups: it runs as root).
+DefaultDependencies=no
+After=systemd-journald.socket
+# The handoff: the splash sends READY at once (ember.service is After= it, so systemd has started
+# it first) and holds /run/ember-splash.hold until it has dropped DRM master: up to ~2 s waiting
+# for the EDID (dw-hdmi picks HDMI vs DVI mode from it at enable), then its modeset. ember-app
+# waits on that file before opening the card, so its open becomes master (crates/ember-splash).
+Before=ember.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/opt/ember/bin/ember-splash
+TimeoutStartSec=3
+# Exits by itself once ember's frame has replaced its buffer (or after 2 min with no taker).
+# SIGTERM: leaves its last frame up where the kernel allows (CLOSEFB) and exits.
+TimeoutStopSec=2
+Restart=no
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ember-splash
+Nice=-5
