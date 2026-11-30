@@ -51,8 +51,8 @@ came back:
   downloads were done.
 
 **It is live on the appliance.** The Pi journal shows `ember: art: art: error sending request` twice in
-every boot over the last three days, at the first frame, before the network is up. Those two images never
-recovered without a restart. The pruned-sync-art path (first review's F3 fix) also re-requests through
+every boot over the last three days, at the first frame, before the network is up. The app never retried those
+two URLs. The pruned-sync-art path (first review's F3 fix) also re-requests through
 `resolve`, so it hit the same drop whenever that URL had been fetched by the app before.
 
 - **Verified:** the new test `art::tests::failed_download_is_retried` points at a closed local port. It
@@ -97,8 +97,7 @@ that needs a re-map. These trigger one:
 
 - another download landing;
 - a sync change;
-- navigation;
-- the minute clock (on some screens only).
+- navigation.
 
 A failed `poll` returns false, so nothing re-maps by itself. On an idle Home screen where every other image is
 already there, a card that failed at boot stays blank until the owner presses a key. That is usually soon
@@ -173,11 +172,14 @@ thread starts. Both grow only with browsing and reset on restart. The Pi current
 
 ## Checked and found sound
 
-- **Layer cache and occlusion culling (verified).**
-  - Desktop `--sample --shot` of six scenes (Home, a scrolled row, deeper rows, the top menu, the Trex page,
-    the Trex page scrolled) with the default renderer is pixel-identical to `EMBER_RENDER=nocull,nocache`
-    (`magick compare -metric AE` = 0 on all).
-  - `EMBER_RENDER=forcecache,check` reports `psnr=inf max-diff=0` for every cached frame.
+- **Occlusion culling and the plain layer (verified on settled frames).**
+  - Desktop `--sample --shot` of six scenes with the default renderer is pixel-identical to
+    `EMBER_RENDER=nocull,nocache` (`magick compare -metric AE` = 0 on all). The scenes were Home, scrolled
+    rows, and the Trex page via the top menu; an Info page does not open in sample mode.
+  - `capture()` skips the layer cache unless `forcecache` is set, so that comparison tests culling only.
+  - `EMBER_RENDER=forcecache,check` reports `psnr=inf max-diff=0` for every plain-layer build and hit.
+  - The crossfade mix, the overlay fold, `warm` and `present_over` did not run in these shots. They were
+    checked by inspection only.
   - Texture-name reuse is handled: `finish_frame` → `evict` → `forget_textures` drops any layer that sampled
     a deleted texture.
   - A glyph atlas reset or a scale change bumps `tex_gen`, which flushes both layers.
@@ -188,13 +190,15 @@ thread starts. Both grow only with browsing and reset on restart. The Pi current
   - a flip error clears `dirty`, so the loop cannot spin;
   - `FLIP_TIMEOUT` unwedges a lost flip;
   - nothing is drawn while asleep.
-  - A failing `modeset` or `swap` returns an error from `run` and ends the process; systemd restarts it.
+  - A failing `modeset` or `swap` returns an error from `run` and ends the process. `ember.service` has
+    `Restart=always`, `RestartSec=1` (tools/pi/ember.service:59-60), so it comes back within ~1 s.
 - **Store SQL:**
   - generation fill and flip is chunked, with the flip done in one small transaction;
   - migrations run one transaction each;
   - `journal_size_limit`, TRUNCATE-then-PASSIVE checkpoints and the purges are all in place;
   - `NOT IN` subqueries are over `INTEGER PRIMARY KEY` columns (no NULLs);
-  - every read takes ids through `parse().unwrap_or(-1)`.
+  - the reads checked (rows.rs lookups, Continue Watching, the details paths) take ids through
+    `parse().unwrap_or(-1)` or `let Ok(..) else continue`.
   - The search index text starts with `\n`, so `bytes[at - 1]` cannot underflow.
   - `parse_iso8601` and `tmdb_size` slice only at checked boundaries.
   - `rows.rs` `rotate` and `trim8` are in bounds for every length.
@@ -216,8 +220,12 @@ thread starts. Both grow only with browsing and reset on restart. The Pi current
   - pre-roll silence is dropped on close;
   - the mixer is capped at 4 voices.
 - **Idle and boot:**
-  - standby never runs with a session: Power stops playback first, Settings is not reachable over the OSD,
-    and the timer is blocked while a session runs;
+  - standby never runs with a session:
+    - Power stops playback first (shell.rs:785-788);
+    - Settings, and with it "Turn off projector", cannot open over the OSD: `page_key` returns early while
+      the OSD is on top (shell.rs:684-690), and the OSD is a modal layer, so `Key::Menu` and the top menu
+      never reach `Route::Settings`;
+    - the idle timer is blocked while a session runs;
   - a key while asleep is swallowed only as the wake;
   - the loading overlay is capped at 2 s after its first drawn frame.
 - **ember-splash:**
@@ -232,10 +240,17 @@ thread starts. Both grow only with browsing and reset on restart. The Pi current
 - `store/read.rs` was read selectively: the panic-prone patterns, Continue Watching and the details paths.
   It was not read line by line.
 - The EPG store, apart from its purge SQL.
-- `kms/output.rs` modeset and plane code, and `kms/gpu.rs`.
+- `kms/output.rs` modeset and plane code, `kms/gpu.rs` and `kms/wake.rs`.
+- ember-render `cull` and the draw internals of `renderer.rs`: covered by the pixel comparisons only.
+- `people.rs`: the Trakt path that runs in production (cast and logos) and its 429 handling.
+- The startup Jellyfin probe: `jellyfin not reachable: connection failed` appears 14 times in the Pi
+  journal, the same class as finding 1 (network not up at boot). It was not checked whether the base URL
+  is resolved again before the next request or the 05:00 sync.
 - `text.rs` (glyph atlas) internals, beyond its reset path.
 - The ember-sfx WAV parser bounds. Its input is embedded and decoded at start, so a bad file fails
   `Sfx::new`.
-- No on-device runs were needed: all three fixes are verified by desktop tests. The fix for finding 1 shows
+- No on-device runs were needed: all three fixes are verified by desktop tests, and `cargo test --workspace`
+  passes (including other workers' uncommitted changes in the tree). The Pi was used read-only and the
+  display lock was not taken. The fix for finding 1 shows
   on the Pi once the app is redeployed: the two boot-time art failures should be followed by successful
   retries.
