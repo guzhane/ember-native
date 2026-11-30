@@ -4,8 +4,13 @@
 //! Trakt rotates refresh tokens: a refresh invalidates the old refresh token. So:
 //! - refreshes are single-flight (an async mutex held across the request, plus an advisory
 //!   file lock next to the token so a second process on this machine waits and re-reads);
-//! - the new token is written atomically (temp file, mode 0600, rename) *before* it is used;
+//! - the new token is written atomically (temp file, mode 0600, rename) *before* it is used,
+//!   and the previous one is kept as `trakt_token.json.bak` until the new one has worked once
+//!   (an authed request succeeded); if the new one is rejected, the backup is restored so the
+//!   next refresh can try the previous refresh token;
 //! - only network errors and 5xx are retried, never a 4xx;
+//! - a network error or 5xx is never an auth failure: the token file is left alone, and while
+//!   the current access token has not expired it keeps being used;
 //! - the token file must never be copied to a second machine: whichever refreshes first locks
 //!   the other out. Log in on each machine separately.
 
@@ -147,6 +152,16 @@ impl std::fmt::Debug for DeviceCode {
     }
 }
 
+/// The previous token, kept next to `path` until a rotated one has worked once.
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+/// The token file, or its backup when the file is missing or unreadable.
+fn load_or_backup(path: &Path) -> Option<TraktToken> {
+    load_token(path).or_else(|| load_token(&backup_path(path)))
+}
+
 /// Reads a token file; `None` unless it has both tokens.
 pub fn load_token(path: &Path) -> Option<TraktToken> {
     let t: TraktToken = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
@@ -165,7 +180,10 @@ pub fn save_token(path: &Path, t: &mut TraktToken) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(match path.extension().and_then(|e| e.to_str()) {
+        Some("bak") => "bak.tmp",
+        _ => "json.tmp",
+    });
     // `mode` applies only when the file is created: a leftover temp file could keep wider
     // permissions, so start from a fresh one.
     let _ = std::fs::remove_file(&tmp);
@@ -206,14 +224,14 @@ impl Trakt {
             base: base.trim_end_matches('/').to_string(),
             client_id: cfg.client_id.clone(),
             client_secret: cfg.client_secret.clone(),
-            token: tokio::sync::Mutex::new(load_token(&token_path)),
+            token: tokio::sync::Mutex::new(load_or_backup(&token_path)),
             token_path,
         })
     }
 
     /// True when a device token is on disk.
     pub async fn authed(&self) -> bool {
-        self.token.lock().await.is_some() || load_token(&self.token_path).is_some()
+        self.token.lock().await.is_some() || load_or_backup(&self.token_path).is_some()
     }
 
     fn with_client(&self, mut body: Value) -> Value {
@@ -235,11 +253,14 @@ impl Trakt {
     }
 
     /// Refreshes the token when it is close to expiry. `Ok(false)` without a token;
-    /// [`ClientError::Auth`] when the refresh is refused (the owner must log in again).
+    /// [`ClientError::Auth`] only when Trakt refuses the refresh (400/401/403: the owner must
+    /// log in again). A network error, 429 or 5xx is returned as such and leaves the token
+    /// file untouched; while the current access token is still valid it is simply kept
+    /// (`Ok(true)`) and the refresh is tried again next time.
     pub async fn ensure_fresh(&self) -> Result<bool> {
         let mut guard = self.token.lock().await;
         // Another process may have rotated the token: the file is the source of truth.
-        *guard = load_token(&self.token_path).or(guard.take());
+        *guard = load_or_backup(&self.token_path).or(guard.take());
         let Some(tok) = guard.clone() else {
             return Ok(false);
         };
@@ -256,7 +277,7 @@ impl Trakt {
         lock.lock()
             .map_err(|e| ClientError::Auth(format!("trakt: token lock: {e}")))?;
         // Re-read under the lock: a concurrent refresh may already have rotated it.
-        let tok = load_token(&self.token_path).unwrap_or(tok);
+        let tok = load_or_backup(&self.token_path).unwrap_or(tok);
         if tok.expires_at - crate::store::now() > REFRESH_EARLY {
             *guard = Some(tok);
             return Ok(true);
@@ -268,12 +289,27 @@ impl Trakt {
         for attempt in 0..2 {
             match self.post_auth("/oauth/token", &body).await {
                 Ok(resp) if resp.status().is_success() => {
-                    let mut new: TraktToken =
-                        resp.json().await.map_err(|e| ClientError::Decode {
-                            service: SERVICE,
-                            message: e.without_url().to_string(),
-                        })?;
-                    // Persist before anything can use (or lose) the rotated refresh token.
+                    // Trakt has rotated the refresh token by now. If the body is lost the new
+                    // one is gone and only a new device login helps (said so in the log).
+                    let mut new: TraktToken = match resp.json().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let message = e.without_url().to_string();
+                            eprintln!(
+                                "ember: trakt: refresh accepted but its answer was lost ({message}); \
+                                 if the next refresh is refused, log in again"
+                            );
+                            return Err(ClientError::Decode {
+                                service: SERVICE,
+                                message,
+                            });
+                        }
+                    };
+                    // Keep the previous token until the new one has worked once, then persist
+                    // the new one before anything can use (or lose) it.
+                    if let Err(e) = save_token(&backup_path(&self.token_path), &mut tok.clone()) {
+                        eprintln!("ember: trakt: token backup not saved: {e}");
+                    }
                     save_token(&self.token_path, &mut new)
                         .map_err(|e| ClientError::Auth(format!("trakt: token not saved: {e}")))?;
                     *guard = Some(new);
@@ -281,6 +317,11 @@ impl Trakt {
                 }
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    if matches!(status, 400 | 401 | 403) {
+                        return Err(ClientError::Auth(format!(
+                            "trakt token refresh refused (HTTP {status}); log in again"
+                        )));
+                    }
                     last = Some(ClientError::Status {
                         service: SERVICE,
                         status,
@@ -298,10 +339,18 @@ impl Trakt {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let why = last.map(|e| e.to_string()).unwrap_or_default();
-        Err(ClientError::Auth(format!(
-            "trakt token refresh failed ({why}); log in again"
-        )))
+        let e = last.unwrap_or(ClientError::Network {
+            service: SERVICE,
+            message: "refresh failed".into(),
+        });
+        if tok.expires_at > crate::store::now() {
+            eprintln!(
+                "ember: trakt: token refresh failed ({e}); using the current token meanwhile"
+            );
+            *guard = Some(tok);
+            return Ok(true);
+        }
+        Err(e)
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str, auth: bool) -> Result<T> {
@@ -311,20 +360,48 @@ impl Trakt {
             .header("trakt-api-version", "2")
             .header("trakt-api-key", &self.client_id)
             .header("Content-Type", "application/json");
-        if auth {
-            if !self.ensure_fresh().await? {
-                return Err(ClientError::Auth("trakt: not logged in".into()));
-            }
-            let token = self
-                .token
-                .lock()
-                .await
-                .as_ref()
-                .map(|t| t.access_token.clone())
-                .unwrap_or_default();
-            req = req.bearer_auth(token);
+        if !auth {
+            return send_json(SERVICE, req).await;
         }
-        send_json(SERVICE, req).await
+        if !self.ensure_fresh().await? {
+            return Err(ClientError::Auth("trakt: not logged in".into()));
+        }
+        let token = self
+            .token
+            .lock()
+            .await
+            .as_ref()
+            .map(|t| t.access_token.clone())
+            .unwrap_or_default();
+        req = req.bearer_auth(token);
+        let resp = req.send().await.map_err(|e| net_err(SERVICE, e))?;
+        let status = resp.status().as_u16();
+        let bak = backup_path(&self.token_path);
+        if (200..300).contains(&status) {
+            // The rotated token works: the previous one is no longer needed.
+            if bak.exists() {
+                let _ = std::fs::remove_file(&bak);
+            }
+        } else if status == 401 && bak.exists() {
+            // A rotated token Trakt does not accept: go back to the previous one, so the next
+            // refresh tries its refresh token instead of a dead pair.
+            let mut guard = self.token.lock().await;
+            if std::fs::rename(&bak, &self.token_path).is_ok() {
+                eprintln!("ember: trakt: new token rejected; restored the previous one");
+            }
+            *guard = load_token(&self.token_path);
+        }
+        if !(200..300).contains(&status) {
+            return Err(ClientError::Status {
+                service: SERVICE,
+                status,
+            });
+        }
+        let bytes = resp.bytes().await.map_err(|e| net_err(SERVICE, e))?;
+        serde_json::from_slice(&bytes).map_err(|e| ClientError::Decode {
+            service: SERVICE,
+            message: e.to_string(),
+        })
     }
 
     fn ranked(rows: Vec<Value>, kind: Kind) -> Vec<TraktTitle> {
@@ -372,8 +449,11 @@ impl Trakt {
     /// Cast and crew with headshots (`id`: Trakt id, slug or IMDb id, never a bare TMDb
     /// number: Trakt would read that as its own id). Raw payload; see [`crate::people::trim`].
     pub async fn people(&self, kind: Kind, id: &str) -> Result<Value> {
-        self.get(&format!("/{}/{id}/people?extended=images", plural(kind)), false)
-            .await
+        self.get(
+            &format!("/{}/{id}/people?extended=images", plural(kind)),
+            false,
+        )
+        .await
     }
 
     /// A title with `?extended=images` (logo, fanart, …).

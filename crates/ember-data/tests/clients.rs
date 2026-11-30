@@ -651,6 +651,8 @@ async fn trakt_refresh_is_single_flight_and_saved_first() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+    // The new token worked: the backup of the previous one is gone.
+    assert!(!dir.path().join("trakt_token.json.bak").exists());
     // A second client (another process) reads the rotated token instead of refreshing again.
     let t2 = trakt(&server, dir.path());
     assert!(t2.ensure_fresh().await.unwrap());
@@ -698,6 +700,88 @@ async fn trakt_refresh_retries_a_5xx_once() {
     write_token(dir.path(), 60);
     let t = trakt(&server, dir.path());
     assert!(t.ensure_fresh().await.unwrap());
+}
+
+#[tokio::test]
+async fn trakt_refresh_failure_is_never_auth_and_keeps_the_token() {
+    // 5xx twice while the access token is still valid: keep using it, file untouched.
+    let server = MockServer::start().await;
+    Mock::given(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(path("/sync/history"))
+        .and(header("Authorization", "Bearer old-access"))
+        .respond_with(fixture("trakt_history.json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_token(dir.path(), 3600);
+    let before = std::fs::read(dir.path().join("trakt_token.json")).unwrap();
+    let t = trakt(&server, dir.path());
+    t.history(10).await.unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("trakt_token.json")).unwrap(),
+        before
+    );
+
+    // Network down with an expired token: a transient error, not "log in again".
+    let dir = tempfile::tempdir().unwrap();
+    write_token(dir.path(), -60);
+    let before = std::fs::read(dir.path().join("trakt_token.json")).unwrap();
+    let cfg = TraktConfig {
+        client_id: "cid".into(),
+        ..Default::default()
+    };
+    let t = Trakt::with_base(
+        http_client(),
+        &cfg,
+        dir.path().join("trakt_token.json"),
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    let e = t.ensure_fresh().await.unwrap_err();
+    assert!(
+        e.is_transient() && !matches!(e, ClientError::Auth(_)),
+        "{e:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("trakt_token.json")).unwrap(),
+        before
+    );
+    assert!(t.authed().await);
+}
+
+#[tokio::test]
+async fn trakt_rotated_token_rejected_restores_the_previous_one() {
+    let server = MockServer::start().await;
+    Mock::given(path("/oauth/token"))
+        .respond_with(fixture("trakt_token_refreshed.json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/sync/history"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_token(dir.path(), 3600);
+    let t = trakt(&server, dir.path());
+    let main = dir.path().join("trakt_token.json");
+    let bak = dir.path().join("trakt_token.json.bak");
+    t.ensure_fresh().await.unwrap();
+    assert_eq!(load_token(&main).unwrap().refresh_token, "new-refresh");
+    assert_eq!(load_token(&bak).unwrap().refresh_token, "old-refresh");
+    // The rotated token is refused on first use: the previous pair comes back.
+    let e = t.history(10).await.unwrap_err();
+    assert_eq!(e.status(), Some(401));
+    assert_eq!(load_token(&main).unwrap().refresh_token, "old-refresh");
+    assert!(!bak.exists());
+    // And a missing main file falls back to a backup.
+    std::fs::rename(&main, &bak).unwrap();
+    assert!(trakt(&server, dir.path()).authed().await);
 }
 
 #[tokio::test]
