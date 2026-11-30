@@ -227,8 +227,20 @@ impl TrexScreen {
                 self.row_scroll[i] = Tween::fixed(0.0, now);
             }
         }
-        // Clamp a picker whose list shrank.
-        self.picker = None;
+        // Fresh data arrives on its own (art that finished downloading, a sync): an open
+        // picker stays open, or the remote's next Down/OK would land on the page under it.
+        // Only one whose list changed length is closed.
+        let tab = self.data_tab();
+        let (cats, years) = (tab.categories.len() + 1, tab.years.len() + 1);
+        if let Some(p) = &self.picker {
+            let len = match p.kind {
+                PickerKind::Category => cats,
+                PickerKind::Year => years,
+            };
+            if len != p.len {
+                self.picker = None;
+            }
+        }
     }
 
     /// The active tab: `Kind::Movie` or `Kind::Show`.
@@ -1149,6 +1161,24 @@ mod tests {
         assert!(!s.filter().is_active());
         assert_eq!(s.focus, Focus::Search);
         assert_eq!(s.key(Key::Back, now), Outcome::Ignored);
+    }
+
+    #[test]
+    fn fresh_data_keeps_an_open_picker() {
+        let (mut s, now) = screen();
+        s.focus = Focus::Category;
+        keys(&mut s, &[Key::Ok, Key::Down], now);
+        assert_eq!(s.picker.as_ref().map(|p| p.focus), Some(1));
+        // Art arriving re-maps the page with the same lists: still open, same entry.
+        s.set_data(sample_data("/x"), now);
+        assert_eq!(s.picker.as_ref().map(|p| p.focus), Some(1));
+        assert_eq!(s.key(Key::Down, now), Outcome::Changed);
+        assert_eq!(s.picker.as_ref().map(|p| p.focus), Some(2));
+        // A list that changed length closes it.
+        let mut d = sample_data("/x");
+        d.movies.categories.pop();
+        s.set_data(d, now);
+        assert!(s.picker.is_none());
     }
 
     #[test]
