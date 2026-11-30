@@ -221,9 +221,9 @@ thread starts. Both grow only with browsing and reset on restart. The Pi current
   - the mixer is capped at 4 voices.
 - **Idle and boot:**
   - standby never runs with a session:
-    - Power stops playback first (shell.rs:785-788);
-    - Settings, and with it "Turn off projector", cannot open over the OSD: `page_key` returns early while
-      the OSD is on top (shell.rs:684-690), and the OSD is a modal layer, so `Key::Menu` and the top menu
+    - Power stops playback first (`power_key`);
+    - Settings, and with it "Turn off projector", cannot open over the OSD: `ignored` returns early while
+      the OSD is on top (shell.rs:652, committed tree), and the OSD is a modal layer, so `Key::Menu` and the top menu
       never reach `Route::Settings`;
     - the idle timer is blocked while a session runs;
   - a key while asleep is swallowed only as the wake;
