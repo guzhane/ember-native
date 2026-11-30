@@ -60,6 +60,11 @@ fn ext_for(content_type: &str, url: &str) -> &'static str {
     }
 }
 
+/// Largest image accepted. Posters and backdrops are well under 5 MB; a broken or hostile URL
+/// (provider icons can point anywhere) must not fill the Pi's memory, since the body is
+/// buffered, nor its disk.
+pub const MAX_BYTES: usize = 16 << 20;
+
 /// Downloads `url` into `dir` unless it is already there; returns the local path.
 /// Written to a temp file and renamed, so a reader never sees half an image.
 pub async fn fetch(client: &reqwest::Client, url: &str, dir: &Path) -> Result<PathBuf, String> {
@@ -67,7 +72,7 @@ pub async fn fetch(client: &reqwest::Client, url: &str, dir: &Path) -> Result<Pa
         return Ok(p);
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("art dir: {e}"))?;
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -86,10 +91,21 @@ pub async fn fetch(client: &reqwest::Client, url: &str, dir: &Path) -> Result<Pa
         return Err(format!("art: not an image ({ctype})"));
     }
     let path = dir.join(format!("{}.{}", stem(url), ext_for(&ctype, url)));
-    let bytes = resp
-        .bytes()
+    let too_big = || format!("art: larger than {} MB", MAX_BYTES >> 20);
+    if resp.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("art: {}", e.without_url()))?;
+        .map_err(|e| format!("art: {}", e.without_url()))?
+    {
+        if bytes.len() + chunk.len() > MAX_BYTES {
+            return Err(too_big());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, &bytes).map_err(|e| format!("art write: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("art rename: {e}"))?;
@@ -132,6 +148,53 @@ pub fn prune(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves `body_len` bytes of a JPEG-typed body, with or without a Content-Length.
+    fn serve(body_len: usize, with_len: bool) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = l.accept() {
+                let mut req = [0u8; 1024];
+                let _ = c.read(&mut req);
+                let len = if with_len {
+                    format!("Content-Length: {body_len}\r\n")
+                } else {
+                    String::new()
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n{len}Connection: close\r\n\r\n"
+                );
+                let chunk = vec![0u8; 64 * 1024];
+                let mut left = body_len;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    if c.write_all(&chunk[..n]).is_err() {
+                        return;
+                    }
+                    left -= n;
+                }
+            }
+        });
+        format!("http://{addr}/big.jpg")
+    }
+
+    #[tokio::test]
+    async fn oversized_downloads_are_refused() {
+        let d = std::env::temp_dir().join(format!("ember-art-cap-{}", std::process::id()));
+        let http = crate::clients::http_client();
+        for with_len in [true, false] {
+            let url = serve(MAX_BYTES + 1, with_len);
+            let e = fetch(&http, &url, &d).await.unwrap_err();
+            assert!(e.contains("larger than"), "{e}");
+            assert!(find(&d, &url).is_none());
+        }
+        let url = serve(1000, false);
+        assert!(fetch(&http, &url, &d).await.is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn stable_names_and_types() {
