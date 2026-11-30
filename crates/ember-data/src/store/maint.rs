@@ -20,6 +20,8 @@ pub struct Purged {
     pub mdblist: usize,
     pub trakt: usize,
     pub usage: usize,
+    /// Trex episode rows of shows gone from the catalogue.
+    pub episodes: usize,
 }
 
 impl Store {
@@ -86,7 +88,9 @@ impl Store {
 
     /// Deletes cache rows nothing has refreshed in [`PURGE_AFTER`]: provider details (also
     /// any for titles no longer in the live Trex generation), MDBList and Trakt lookups, and
-    /// MDBList's daily counters older than 31 days.
+    /// MDBList's daily counters older than 31 days. Trex episodes go by catalogue membership,
+    /// never by age: those of a show no longer in the live generation, unless the watch history
+    /// still points at the show (Continue Watching and its next episode need them).
     pub fn purge_caches(&self) -> Result<Purged> {
         let old = now() - PURGE_AFTER;
         let c = &self.conn;
@@ -105,11 +109,20 @@ impl Store {
             "DELETE FROM mdblist_usage WHERE day < ?1",
             [format!("{y:04}-{m:02}-{d:02}")],
         )?;
+        let episodes = c.execute(
+            &self.g(
+                "DELETE FROM trex_episodes WHERE series_id NOT IN (SELECT series_id FROM trex_series)
+                 AND series_id NOT IN (SELECT CAST(series_id AS INTEGER) FROM watch_history
+                                       WHERE kind='episode' AND series_id != '')",
+            )?,
+            [],
+        )?;
         Ok(Purged {
             details,
             mdblist,
             trakt,
             usage,
+            episodes,
         })
     }
 
@@ -163,11 +176,60 @@ mod tests {
                 details: 1,
                 mdblist: 1,
                 trakt: 1,
-                usage: 1
+                usage: 1,
+                episodes: 0
             }
         );
         assert!(s.trakt_get("people:b").unwrap().is_some());
         assert_eq!(s.purge_caches().unwrap(), Purged::default());
+    }
+
+    #[test]
+    fn purges_episodes_of_shows_gone_from_the_catalogue() {
+        let mut s = Store::open_in_memory().unwrap();
+        let show = |id: i64| crate::store::write::TrexSeriesRow {
+            series_id: id,
+            title: format!("S{id}"),
+            norm: format!("s{id}"),
+            mkey: format!("s{id}"),
+            ..Default::default()
+        };
+        // Show 1 stays in the catalogue (its details row is old); 2 and 3 left it.
+        let cat = crate::store::write::TrexCatalogue {
+            series: vec![show(1)],
+            ..Default::default()
+        };
+        s.replace_trex_catalogue(&cat).unwrap();
+        let ep = |id: &str| crate::store::write::TrexEpisodeRow {
+            id: id.into(),
+            season: 1,
+            episode: 1,
+            ..Default::default()
+        };
+        for (sid, eid) in [("1", "e1"), ("2", "e2"), ("3", "e3")] {
+            s.put_trex_details("show", sid, &serde_json::json!({}), Some(&[ep(eid)]))
+                .unwrap();
+        }
+        s.conn
+            .execute(
+                "UPDATE trex_details_cache SET fetched = ?1 WHERE id = '1'",
+                [now() - PURGE_AFTER - 10],
+            )
+            .unwrap();
+        // Show 3 is in the watch history.
+        let e3 = crate::model::ItemRef::trex(crate::model::Kind::Episode, "e3");
+        s.record_progress(&e3, 60, 1200).unwrap();
+        let p = s.purge_caches().unwrap();
+        assert_eq!(p.episodes, 1);
+        let left: Vec<String> = s
+            .conn
+            .prepare("SELECT id FROM trex_episodes ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(left, ["e1", "e3"]);
     }
 
     #[test]

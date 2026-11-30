@@ -848,8 +848,8 @@ async fn full_steps(eng: &Engine, store: &mut Store, problems: &mut Vec<String>)
     // 6. Housekeeping: cache rows nobody refreshed in weeks, then shrink the WAL.
     match store.purge_caches() {
         Ok(p) if p != crate::store::Purged::default() => eprintln!(
-            "ember sync: purged {} details, {} mdblist, {} trakt, {} usage rows",
-            p.details, p.mdblist, p.trakt, p.usage
+            "ember sync: purged {} details, {} mdblist, {} trakt, {} usage, {} episode rows",
+            p.details, p.mdblist, p.trakt, p.usage, p.episodes
         ),
         Ok(_) => {}
         Err(e) => eng.warn(&format!("purge: {e}")),
