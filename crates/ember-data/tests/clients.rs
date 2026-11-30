@@ -803,6 +803,68 @@ async fn mdblist_lookup_caches_hits_and_misses() {
     assert!(!d.stale);
 }
 
+/// After a 429, a 401 or a network failure, the rest of the pass spends no more requests.
+#[tokio::test]
+async fn mdblist_circuit_breaker() {
+    use ember_data::clients::mdblist::{BLOCK_AUTH, BLOCK_KEY, BLOCK_NETWORK};
+    let ids = |i: &str| LookupIds {
+        imdb: Some(i.into()),
+        ..Default::default()
+    };
+    let now = ember_data::store::now();
+    let used = |s: &Store| {
+        s.mdblist_used(&{
+            let (y, m, d) = ember_data::text::civil_from_days(ember_data::store::now() / 86400);
+            format!("{y:04}-{m:02}-{d:02}")
+        })
+        .unwrap()
+    };
+    let until = |s: &Store| s.meta(BLOCK_KEY).unwrap().unwrap().parse::<i64>().unwrap();
+    for (status, retry, min, max) in [
+        (429, Some("600"), 600, 605),
+        (429, None, 1, 86400 + 5),
+        (401, None, BLOCK_AUTH, BLOCK_AUTH + 5),
+        (503, None, BLOCK_NETWORK, BLOCK_NETWORK + 5),
+    ] {
+        let server = MockServer::start().await;
+        let mut r = ResponseTemplate::new(status);
+        if let Some(a) = retry {
+            r = r.insert_header("Retry-After", a);
+        }
+        Mock::given(method("GET"))
+            .respond_with(r)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = Store::open_in_memory().unwrap();
+        let m = Mdblist::with_base(http_client(), "k", &server.uri()).unwrap();
+        let _ = m.lookup(&store, Kind::Movie, &ids("tt0000001")).await;
+        for i in 2..6 {
+            let r = m
+                .lookup(&store, Kind::Movie, &ids(&format!("tt000000{i}")))
+                .await;
+            assert!(matches!(r, Ok(None)), "{status}: {r:?}");
+        }
+        assert_eq!(used(&store), 1, "{status}: one request spent");
+        let wait = until(&store) - now;
+        assert!((min..=max).contains(&wait), "{status}: {wait}");
+        server.verify().await;
+    }
+    // Network failure.
+    let store = Store::open_in_memory().unwrap();
+    let m = Mdblist::with_base(http_client(), "k", "http://127.0.0.1:9").unwrap();
+    assert!(m
+        .lookup(&store, Kind::Movie, &ids("tt0000001"))
+        .await
+        .is_err());
+    assert!(matches!(
+        m.lookup(&store, Kind::Movie, &ids("tt0000002")).await,
+        Ok(None)
+    ));
+    assert_eq!(used(&store), 1);
+    assert!(until(&store) - now >= BLOCK_NETWORK);
+}
+
 #[tokio::test]
 async fn mdblist_errors_hide_the_key() {
     let m = Mdblist::with_base(http_client(), "mdb-secret-key", "http://127.0.0.1:9").unwrap();
