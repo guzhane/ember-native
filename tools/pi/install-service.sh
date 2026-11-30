@@ -199,6 +199,16 @@ do_install() {
 		install_file asound.conf /etc/asound.conf 644
 	fi
 
+	# CPU governor: Armbian's default `ondemand` (200 ms sampling, idles at 480 MHz) makes every
+	# key press run at a third of full speed (docs/reports/latency.md: Trex search 74 -> 48 ms with
+	# schedutil). schedutil ramps on demand and still idles low.
+	if [[ -f /etc/default/cpufrequtils ]] && ! grep -q '^GOVERNOR=schedutil$' /etc/default/cpufrequtils; then
+		sed -i 's/^GOVERNOR=.*/GOVERNOR=schedutil/' /etc/default/cpufrequtils
+		echo "  set GOVERNOR=schedutil in /etc/default/cpufrequtils"
+	fi
+	for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+		[[ -w $g ]] && grep -qw schedutil "${g%/*}/scaling_available_governors" && echo schedutil > "$g"
+	done
 	systemctl daemon-reload
 	# New rules take effect on the next event for each device (boot, hotplug). No `udevadm trigger`:
 	# a synthetic change event on the DRM card would reach the app that is running right now.

@@ -167,8 +167,8 @@ impl Config {
         set("subs-with-matching-audio", "no");
         // Moderate cache: Pi has 2 GB RAM shared with the GPU and the UI's texture cache.
         set("cache", "yes");
-        set("demuxer-max-bytes", "96MiB");
-        set("demuxer-max-back-bytes", "16MiB");
+        set("demuxer-max-bytes", "48MiB");
+        set("demuxer-max-back-bytes", "8MiB");
         set("network-timeout", "15");
 
         match self.video {
