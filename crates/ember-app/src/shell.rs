@@ -221,7 +221,7 @@ pub struct Shell {
     home_stale: bool,
     /// Display power: the idle-standby timer and whether the projector is asleep.
     idle: Idle,
-    /// Asleep and CEC reports power: when to ask next (see `POWER_CHECK`).
+    /// Asleep and CEC can report power: when to look next (see `POWER_CHECK`).
     power_check: Option<Instant>,
     /// After start: when to ask CEC whether the projector is off (then start asleep, without
     /// sending a standby), and how many more tries if it has not answered yet.
@@ -572,7 +572,8 @@ impl Shell {
         if let Some(s) = &self.sfx {
             s.set_muted(true);
         }
-        self.power_check = self.display().power().map(|_| Instant::now() + POWER_CHECK);
+        self.power_check =
+            crate::idle::first_power_check(self.display(), Instant::now(), POWER_CHECK);
     }
 
     /// Asleep was cleared (`Idle` already knows): timers and sounds back.
@@ -1614,6 +1615,9 @@ impl Shell {
                     self.woke(now, "the projector reports it is on");
                     return true;
                 }
+                // A fresh answer for the next look (the state only changes on CEC traffic,
+                // and a projector turned on with its own remote may not announce itself).
+                self.display().refresh_power();
             }
             return false;
         }

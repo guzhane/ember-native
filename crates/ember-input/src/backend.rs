@@ -22,6 +22,7 @@ const FLAG_ANNOUNCE: u32 = 2;
 const FLAG_STANDBY: u32 = 4;
 const FLAG_WAKE: u32 = 8;
 const FLAG_VOLUME: u32 = 16;
+const FLAG_POWER_QUERY: u32 = 32;
 
 /// [`Handle::audio_system`] encoding in an `AtomicU8` (same values as the power state).
 const AUDIO_UNKNOWN: u8 = 0;
@@ -132,6 +133,10 @@ impl Handle {
 
     pub fn display_wake(&self) {
         self.signal(FLAG_WAKE);
+    }
+
+    pub fn query_display_power(&self) {
+        self.signal(FLAG_POWER_QUERY);
     }
 
     pub fn display_power(&self) -> Option<bool> {
@@ -471,6 +476,11 @@ impl Backend {
                     match self.cec.as_mut() {
                         Some(c) => vs.into_iter().for_each(|v| c.volume(v, now)),
                         None => eprintln!("ember-input: cec: volume: no adapter; ignored"),
+                    }
+                }
+                if f & FLAG_POWER_QUERY != 0 {
+                    if let Some(c) = self.cec.as_mut() {
+                        c.query_display_power(now);
                     }
                 }
                 if f & (FLAG_STANDBY | FLAG_WAKE) != 0 {

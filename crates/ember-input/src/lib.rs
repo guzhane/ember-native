@@ -131,6 +131,16 @@ impl Input {
         }
     }
 
+    /// Ask the TV for its power state again (`<Give Device Power Status>`: a query, it never
+    /// turns anything on). The answer shows in [`Input::display_power`] a moment later.
+    /// Returns at once.
+    pub fn query_display_power(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(h) = &self.inner {
+            h.query_display_power();
+        }
+    }
+
     /// The TV's power state as it last reported it: `Some(true)` on (or turning on),
     /// `Some(false)` standby (or turning off), `None` unknown (no CEC, or no answer yet). Asked
     /// a few seconds after the address is claimed and after standby/wake; also updated when the

@@ -530,6 +530,15 @@ impl Cec {
         self.power_query_at = Some(now + POWER_QUERY_DELAY);
     }
 
+    /// Ask the TV for its power state now (`<Give Device Power Status>`, a query that changes
+    /// nothing); the answer updates [`crate::Input::display_power`]. Ignored while no logical
+    /// address is claimed (asked once one is).
+    pub fn query_display_power(&mut self, now: Instant) {
+        if self.power_query_at.is_none_or(|t| t > now) {
+            self.power_query_at = Some(now);
+        }
+    }
+
     /// A key arrived on one of our remotes (see `announce` for what that triggers).
     pub fn user_activity(&mut self, now: Instant) {
         let ready = self.ready();

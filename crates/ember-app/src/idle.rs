@@ -19,6 +19,24 @@ pub trait DisplayPower {
     fn power(&self) -> Option<bool> {
         None
     }
+
+    /// Whether [`DisplayPower::power`] can ever be known (CEC is running), even if it is not
+    /// known right now.
+    fn can_report(&self) -> bool {
+        false
+    }
+
+    /// Ask the display for its power state again; the answer shows in `power()` later.
+    fn refresh_power(&self) {}
+}
+
+/// While asleep, when to look at the display's power state first (so the owner turning it on
+/// with its own remote is noticed): whenever the state can be told at all, known yet or not.
+/// The state at the moment of standby is often still unknown (no answer yet, or the CEC
+/// address is being re-claimed), and arming only on a known state left the poll off for the
+/// whole night.
+pub fn first_power_check(d: &dyn DisplayPower, now: Instant, every: Duration) -> Option<Instant> {
+    d.can_report().then(|| now + every)
 }
 
 /// No CEC (desktop, or the remotes are not running): log the transitions only.
@@ -48,6 +66,14 @@ impl DisplayPower for ember_input::Input {
 
     fn power(&self) -> Option<bool> {
         self.display_power()
+    }
+
+    fn can_report(&self) -> bool {
+        true
+    }
+
+    fn refresh_power(&self) {
+        self.query_display_power();
     }
 }
 
@@ -160,6 +186,24 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CEC that has not heard the display's power state (yet).
+    struct Unknown;
+    impl DisplayPower for Unknown {
+        fn standby(&self) {}
+        fn wake(&self) {}
+        fn can_report(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn power_poll_arms_without_a_known_state() {
+        let t0 = Instant::now();
+        let every = Duration::from_secs(60);
+        assert_eq!(first_power_check(&Unknown, t0, every), Some(t0 + every));
+        assert_eq!(first_power_check(&LogOnly, t0, every), None, "no CEC: nothing to ask");
+    }
 
     const T: Duration = Duration::from_secs(15 * 60);
 
