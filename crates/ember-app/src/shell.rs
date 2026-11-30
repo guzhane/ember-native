@@ -1661,6 +1661,13 @@ impl Shell {
             }
         }
         changed |= self.settle_art(now);
+        // A failed download's retry came due: re-map what is on screen, which resolves (and
+        // so retries) it, even when nothing else would re-map (an idle Home after a boot
+        // whose network came up late).
+        if self.art.take_due(now) {
+            self.remap_visible(now);
+            changed = true;
+        }
         // A live restart after a stream error is scheduled inside the player, with no
         // wakeup of its own: run it on time (review F12).
         if self
@@ -1740,6 +1747,9 @@ impl Shell {
         }
         if let Some(t) = self.art_dirty {
             d = d.min(t + ART_SETTLE);
+        }
+        if let Some(t) = self.art.retry_due() {
+            d = d.min(t);
         }
         if let Some(s) = &self.session {
             d = d.min(s.last_report + REPORT_EVERY);

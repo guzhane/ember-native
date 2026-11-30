@@ -5,7 +5,12 @@
 //! its view models when [`Art::poll`] reports new files.
 //!
 //! Files live in their own directory (`~/.cache/ember/ui-art`): sync's art cache is pruned to
-//! exactly what Home shows. This one is trimmed to [`CAP_BYTES`] at start, oldest first.
+//! exactly what Home shows. This one is trimmed to [`CAP_BYTES`] at start and again after every
+//! [`TRIM_EVERY`] downloaded, oldest first. The per-URL bookkeeping is bounded by [`MAX_STATE`].
+//!
+//! A failed download is retried with a backoff; [`Art::retry_due`] is a deadline for the event
+//! loop, so a card that failed (e.g. at boot, before the network was up) is looked at again
+//! even when nothing else re-maps the screen.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,6 +24,11 @@ use ember_data::art;
 const PARALLEL: usize = 6;
 /// Disk budget for the downloaded walls (w185 posters are ~15 KB).
 const CAP_BYTES: u64 = 256 * 1024 * 1024;
+/// Downloaded bytes between two trims of the directory.
+const TRIM_EVERY: u64 = 32 * 1024 * 1024;
+/// URLs remembered at most. Past it, `Ready` entries are forgotten (a later resolve finds the
+/// file on disk again), then failed ones.
+const MAX_STATE: usize = 4096;
 
 enum State {
     Pending,
@@ -53,12 +63,21 @@ pub struct Art {
     /// Failures so far per URL (cleared on success), for the retry backoff.
     tries: HashMap<String, u32>,
     jobs: Option<Sender<String>>,
-    done: Option<Receiver<(String, Result<PathBuf, String>)>>,
+    done: Option<Receiver<Done>>,
     /// Scrubbed from download errors before they are logged (provider host etc.).
     secrets: Vec<String>,
     pending: usize,
     /// Set when downloads landed since the last `poll`.
     fresh: bool,
+    /// The earliest moment a failed URL may be tried again (a deadline for the loop).
+    retry_due: Option<Instant>,
+}
+
+/// What the download thread reports.
+enum Done {
+    File(String, Result<PathBuf, String>),
+    /// The directory was trimmed: some files may be gone.
+    Trimmed,
 }
 
 impl Art {
@@ -74,6 +93,7 @@ impl Art {
             pending: 0,
             fresh: false,
             secrets: Vec::new(),
+            retry_due: None,
         }
     }
 
@@ -99,6 +119,7 @@ impl Art {
             pending: 0,
             fresh: false,
             secrets: Vec::new(),
+            retry_due: None,
         }
     }
 
@@ -134,6 +155,7 @@ impl Art {
             // Never tried, or a failure whose retry is due: look again / download again.
             Some(State::Failed { .. }) | None => {}
         }
+        self.bound_state();
         for dir in [self.sync_dir.as_deref(), Some(self.dir.as_path())]
             .into_iter()
             .flatten()
@@ -151,13 +173,10 @@ impl Art {
                 self.pending += 1;
             }
             _ => {
-                self.state.insert(
-                    url.to_string(),
-                    State::Failed {
-                        at: Instant::now(),
-                        tries,
-                    },
-                );
+                let at = Instant::now();
+                self.state
+                    .insert(url.to_string(), State::Failed { at, tries });
+                self.note_retry(at + retry_after(tries));
             }
         }
         String::new()
@@ -165,30 +184,95 @@ impl Art {
 
     /// Collect finished downloads. True when new files arrived (re-map the views).
     pub fn poll(&mut self) -> bool {
+        let mut msgs = Vec::new();
         if let Some(rx) = &self.done {
-            while let Ok((url, res)) = rx.try_recv() {
-                self.pending = self.pending.saturating_sub(1);
-                let st = match res {
-                    Ok(p) if decodable(&p) => {
-                        self.fresh = true;
-                        State::Ready(p.to_string_lossy().into_owned())
-                    }
-                    // A type the renderer cannot decode: retried only rarely.
-                    Ok(_) => failed(&mut self.tries, &url, 9),
-                    Err(e) => {
-                        let e = ember_player::scrub(&ember_data::mask::mask_url(&e), &self.secrets);
-                        eprintln!("ember: art: {e}");
-                        let n = self.tries.get(&url).copied().unwrap_or(0);
-                        failed(&mut self.tries, &url, n)
-                    }
-                };
-                if matches!(st, State::Ready(_)) {
-                    self.tries.remove(&url);
-                }
-                self.state.insert(url, st);
+            while let Ok(m) = rx.try_recv() {
+                msgs.push(m);
             }
         }
+        for m in msgs {
+            let (url, res) = match m {
+                Done::File(url, res) => (url, res),
+                Done::Trimmed => {
+                    // Forget files the trim removed, so they are fetched again when shown.
+                    let dir = self.dir.clone();
+                    self.state.retain(|_, st| match st {
+                        State::Ready(p) => !Path::new(p).starts_with(&dir) || Path::new(p).exists(),
+                        _ => true,
+                    });
+                    self.fresh = true;
+                    continue;
+                }
+            };
+            self.pending = self.pending.saturating_sub(1);
+            let st = match res {
+                Ok(p) if decodable(&p) => {
+                    self.fresh = true;
+                    State::Ready(p.to_string_lossy().into_owned())
+                }
+                // A type the renderer cannot decode: retried only rarely.
+                Ok(_) => failed(&mut self.tries, &url, 9),
+                Err(e) => {
+                    let e = ember_player::scrub(&ember_data::mask::mask_url(&e), &self.secrets);
+                    eprintln!("ember: art: {e}");
+                    let n = self.tries.get(&url).copied().unwrap_or(0);
+                    failed(&mut self.tries, &url, n)
+                }
+            };
+            match &st {
+                State::Ready(_) => {
+                    self.tries.remove(&url);
+                }
+                State::Failed { at, tries } => self.note_retry(*at + retry_after(*tries)),
+                State::Pending => {}
+            }
+            self.state.insert(url, st);
+        }
         std::mem::take(&mut self.fresh)
+    }
+
+    /// When a failed download is next due for a retry: the event loop's deadline for
+    /// [`Art::take_due`].
+    pub fn retry_due(&self) -> Option<Instant> {
+        self.retry_due
+    }
+
+    /// True once a retry has come due: the caller re-maps the visible screen, which resolves
+    /// (and so retries) the failed URLs it shows. The next deadline is the earliest failure
+    /// not yet due, so due ones that are not on screen never make the loop spin.
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        if self.retry_due.is_none_or(|t| t > now) {
+            return false;
+        }
+        self.retry_due = self
+            .state
+            .values()
+            .filter_map(|st| match st {
+                State::Failed { at, tries } => Some(*at + retry_after(*tries)),
+                _ => None,
+            })
+            .filter(|&t| t > now)
+            .min();
+        true
+    }
+
+    fn note_retry(&mut self, at: Instant) {
+        self.retry_due = Some(self.retry_due.map_or(at, |t| t.min(at)));
+    }
+
+    /// Keep the bookkeeping under [`MAX_STATE`] URLs: drop `Ready` entries first (their files
+    /// are found on disk again), then failures; downloads in flight always stay.
+    fn bound_state(&mut self) {
+        if self.state.len() < MAX_STATE {
+            return;
+        }
+        self.state.retain(|_, st| !matches!(st, State::Ready(_)));
+        if self.state.len() >= MAX_STATE / 2 {
+            self.state.retain(|_, st| matches!(st, State::Pending));
+        }
+        if self.tries.len() >= MAX_STATE {
+            self.tries.clear();
+        }
     }
 
     /// Downloads still running.
@@ -209,10 +293,10 @@ fn decodable(p: &Path) -> bool {
 fn run(
     dir: PathBuf,
     jobs: Receiver<String>,
-    done: Sender<(String, Result<PathBuf, String>)>,
+    done: Sender<Done>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
-    trim(&dir, CAP_BYTES);
+    let _ = trim(&dir, CAP_BYTES);
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -243,6 +327,7 @@ fn run(
             })
             .ok();
         let mut open = true;
+        let mut since_trim: u64 = 0;
         loop {
             while running.len() < PARALLEL {
                 let Some(url) = queue.pop_front() else { break };
@@ -267,8 +352,17 @@ fn run(
                 Some(r) = running.join_next(), if !running.is_empty() => {
                     if let Ok((url, res)) = r {
                         seen.remove(&url);
-                        if done.send((url, res)).is_err() {
+                        if let Ok(p) = &res {
+                            since_trim += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                        }
+                        if done.send(Done::File(url, res)).is_err() {
                             return;
+                        }
+                        if since_trim >= TRIM_EVERY {
+                            since_trim = 0;
+                            if trim(&dir, CAP_BYTES) && done.send(Done::Trimmed).is_err() {
+                                return;
+                            }
                         }
                         wake();
                     }
@@ -278,10 +372,10 @@ fn run(
     });
 }
 
-/// Delete the oldest files until the directory is under `cap` bytes.
-fn trim(dir: &Path, cap: u64) {
+/// Delete the oldest files until the directory is under `cap` bytes. True if any went.
+fn trim(dir: &Path, cap: u64) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+        return false;
     };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = rd
         .flatten()
@@ -298,7 +392,7 @@ fn trim(dir: &Path, cap: u64) {
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
     if total <= cap {
-        return;
+        return false;
     }
     files.sort();
     for (_, len, p) in files {
@@ -309,6 +403,7 @@ fn trim(dir: &Path, cap: u64) {
             total -= len;
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -331,7 +426,7 @@ mod tests {
             std::fs::write(d.join(format!("{i}.jpg")), vec![0u8; 100]).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        trim(&d, 250);
+        assert!(trim(&d, 250));
         let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().collect();
         assert!(left.len() <= 2);
         assert!(d.join("3.jpg").exists());
@@ -389,11 +484,84 @@ mod tests {
         assert_eq!(a.resolve(&url), "");
         assert_eq!(a.pending(), 1);
         settle(&mut a);
-        assert_eq!(a.pending(), 0, "the retry was dropped by the download thread");
+        assert_eq!(
+            a.pending(),
+            0,
+            "the retry was dropped by the download thread"
+        );
         assert!(matches!(
             a.state.get(&url),
             Some(State::Failed { tries: 1, .. })
         ));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn retry_deadline_fires_once_per_failure() {
+        let mut a = Art::offline();
+        let t0 = Instant::now();
+        assert_eq!(a.retry_due(), None);
+        // Offline: the URL fails at once (no download thread).
+        assert_eq!(a.resolve("https://h/a.jpg"), "");
+        let due = a.retry_due().expect("a failure arms the deadline");
+        assert!(due >= t0 + retry_after(0) && due <= Instant::now() + retry_after(0));
+        assert!(!a.take_due(due - Duration::from_millis(1)));
+        assert!(a.take_due(due), "due: the caller re-maps");
+        assert_eq!(
+            a.retry_due(),
+            None,
+            "nothing else pending: no spin on a due entry"
+        );
+        assert!(!a.take_due(due + Duration::from_secs(1)));
+        // The re-map resolves it again: tried again, failed again, next deadline later.
+        let Some(State::Failed { at, .. }) = a.state.get_mut("https://h/a.jpg") else {
+            unreachable!()
+        };
+        *at -= retry_after(0) * 2;
+        assert_eq!(a.resolve("https://h/a.jpg"), "");
+        assert!(a.retry_due().is_some_and(|t| t > due));
+    }
+
+    #[test]
+    fn bookkeeping_is_bounded() {
+        let mut a = Art::offline();
+        for i in 0..MAX_STATE {
+            a.state.insert(
+                format!("https://h/{i}.jpg"),
+                State::Ready(format!("/x/{i}.jpg")),
+            );
+        }
+        a.state.insert("https://h/p.jpg".into(), State::Pending);
+        let _ = a.resolve("https://h/new.jpg");
+        assert!(a.state.len() < MAX_STATE / 2, "{}", a.state.len());
+        assert!(matches!(
+            a.state.get("https://h/p.jpg"),
+            Some(State::Pending)
+        ));
+    }
+
+    #[test]
+    fn trimmed_files_are_forgotten() {
+        let d = std::env::temp_dir().join(format!("ember-art-trimmed-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let kept = d.join("kept.jpg");
+        std::fs::write(&kept, b"x").unwrap();
+        let mut a = Art::offline();
+        a.dir = d.clone();
+        let (tx, rx) = mpsc::channel();
+        a.done = Some(rx);
+        a.state
+            .insert("u1".into(), State::Ready(kept.to_string_lossy().into()));
+        a.state.insert(
+            "u2".into(),
+            State::Ready(d.join("gone.jpg").to_string_lossy().into()),
+        );
+        a.state
+            .insert("u3".into(), State::Ready("/elsewhere/x.jpg".into()));
+        tx.send(Done::Trimmed).unwrap();
+        assert!(a.poll(), "re-map so the trimmed ones are fetched again");
+        assert!(a.state.contains_key("u1") && !a.state.contains_key("u2"));
+        assert!(a.state.contains_key("u3"), "only this directory is trimmed");
         let _ = std::fs::remove_dir_all(&d);
     }
 
