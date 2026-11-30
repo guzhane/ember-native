@@ -35,6 +35,8 @@ sources configured, or with --sample, the mockup library is shown instead.
   --no-sync          don't start the background sync
   --no-sfx           no UI sounds
   --no-power         log Reboot / Power Off / Restart instead of doing them
+  --no-cec           leave HDMI-CEC alone (no address claim, no standby/wake frames; the
+                     remote's evdev keys still work): test runs with the projector off
   --idle-standby-secs N  projector standby after N idle seconds on the menus (debugging;
                      overrides [display] idle_standby_mins, 0 disables)
   --play FILE|URL    start playing a file (debugging the video path)
@@ -69,6 +71,7 @@ pub(crate) struct Args {
     no_sync: bool,
     no_sfx: bool,
     no_power: bool,
+    no_cec: bool,
     idle_standby_secs: Option<u64>,
     play: Option<String>,
     shot: Option<PathBuf>,
@@ -92,6 +95,7 @@ fn parse_args() -> Result<Args, String> {
         no_sync: false,
         no_sfx: false,
         no_power: false,
+        no_cec: false,
         idle_standby_secs: None,
         play: None,
         shot: None,
@@ -113,6 +117,7 @@ fn parse_args() -> Result<Args, String> {
             "--no-sync" => args.no_sync = true,
             "--no-sfx" => args.no_sfx = true,
             "--no-power" => args.no_power = true,
+            "--no-cec" => args.no_cec = true,
             "--idle-standby-secs" => {
                 let v = value("--idle-standby-secs")?;
                 args.idle_standby_secs = Some(
@@ -177,6 +182,7 @@ impl Args {
             idle_standby: self.idle_standby_secs.map(std::time::Duration::from_secs),
             shot: self.shot.is_some(),
             remotes: drm,
+            cec: !self.no_cec,
             pi: drm,
             play: self.play.clone(),
             keys: self.keys.clone(),

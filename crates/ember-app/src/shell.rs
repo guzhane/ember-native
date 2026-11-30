@@ -98,6 +98,9 @@ pub struct Options {
     pub shot: bool,
     /// Pi: read the remotes (evdev + CEC).
     pub remotes: bool,
+    /// With `remotes`: HDMI-CEC too (`--no-cec` leaves the adapter closed: no address claim,
+    /// standby and wake are logged and dropped).
+    pub cec: bool,
     pub pi: bool,
     /// Start playing this file or URL (debugging).
     pub play: Option<String>,
@@ -389,7 +392,12 @@ impl Shell {
         #[cfg(target_os = "linux")]
         if self.opts.remotes && !self.opts.shot {
             let ib = inbox.clone();
-            match ember_input::Input::start(move |k| ib.key(k)) {
+            let mut cfg = ember_input::Config::default();
+            if !self.opts.cec {
+                cfg.cec_device = None;
+                eprintln!("ember: --no-cec: HDMI-CEC left alone");
+            }
+            match ember_input::Input::start_with(cfg, move |k| ib.key(k)) {
                 Ok(i) => self.input = Some(i),
                 Err(e) => eprintln!("ember: remotes: {e}"),
             }
