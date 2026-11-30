@@ -1,0 +1,11 @@
+[Unit]
+Description=Ember health sample every 10 min
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+AccuracySec=1min
+Unit=ember-monitor.service
+
+[Install]
+WantedBy=timers.target

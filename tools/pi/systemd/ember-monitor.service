@@ -1,0 +1,15 @@
+# Passive health sample of ember.service (ember-monitor.sh): one CSV line per run in
+# ~ember/.local/state/ember/monitor.csv. Started by ember-monitor.timer; installed by install-service.sh.
+[Unit]
+Description=Ember health sample (RSS, fds, sockets, db/WAL, art cache)
+After=ember.service
+
+[Service]
+Type=oneshot
+User=ember
+Group=ember
+ExecStart=/opt/ember/bin/ember-monitor
+Slice=ember_side.slice
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle

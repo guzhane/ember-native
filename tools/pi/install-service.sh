@@ -38,6 +38,9 @@ files=(
 	"systemd/device-timeout.conf:$unit_dir/dev-ember-cec.device.d/ember.conf"
 	"systemd/71-ember.rules:/etc/udev/rules.d/71-ember.rules"
 	"systemd/ember-power.sudoers:/etc/sudoers.d/ember-power"
+	"systemd/ember-monitor.sh:/opt/ember/bin/ember-monitor"
+	"systemd/ember-monitor.service:$unit_dir/ember-monitor.service"
+	"systemd/ember-monitor.timer:$unit_dir/ember-monitor.timer"
 )
 
 die() { echo "install-service: $*" >&2; exit 1; }
@@ -93,6 +96,7 @@ fi
 status() {
 	echo "unit file:   $(systemctl is-enabled ember.service 2>&1 || true)   active: $(systemctl is-active ember.service 2>&1 || true)"
 	echo "side timer:  $(systemctl is-enabled ember-side.timer 2>&1 || true)"
+	echo "monitor:     $(systemctl is-enabled ember-monitor.timer 2>&1 || true), $(systemctl is-active ember-monitor.timer 2>&1 || true) (~$user/.local/state/ember/monitor.csv)"
 	echo "binary:      $(ls -l $bin_dst 2>&1)"
 	echo "splash:      $(ls -l $splash_dst 2>&1)   unit: $(systemctl is-active ember-splash.service 2>&1 || true) (runs at boot only)"
 	if [[ -x $bin_dst ]]; then
@@ -179,6 +183,7 @@ do_install() {
 	for f in "${files[@]}"; do
 		case ${f#*:} in
 		/etc/sudoers.d/*) mode=440 ;;
+		*/bin/*) mode=755 ;;
 		*) mode=644 ;;
 		esac
 		install_file "${f%%:*}" "${f#*:}" "$mode"
@@ -198,8 +203,15 @@ do_install() {
 	# New rules take effect on the next event for each device (boot, hotplug). No `udevadm trigger`:
 	# a synthetic change event on the DRM card would reach the app that is running right now.
 	udevadm control --reload-rules
-	systemd-analyze verify "$unit_dir/ember.service" "$unit_dir/ember-splash.service" "$unit_dir/ember-side.timer" "$unit_dir/ember_side.slice" 2>&1 |
+	systemd-analyze verify "$unit_dir/ember.service" "$unit_dir/ember-splash.service" "$unit_dir/ember-side.timer" "$unit_dir/ember_side.slice" \
+		"$unit_dir/ember-monitor.service" "$unit_dir/ember-monitor.timer" 2>&1 |
 		grep -v -E 'getty@tty1|Command .* is not executable' || true
+	# The passive monitor (one CSV line every 10 min, docs/pi-app.md) follows the appliance: on
+	# whenever ember.service is enabled.
+	if systemctl -q is-enabled ember.service 2>/dev/null; then
+		systemctl enable --now ember-monitor.timer 2>&1 | grep -v '^Created symlink' || true
+		echo "  ember-monitor.timer: $(systemctl is-active ember-monitor.timer)"
+	fi
 	echo "installed; ember.service is $(systemctl is-enabled ember.service 2>&1 || true) (nothing started)"
 }
 
@@ -225,17 +237,19 @@ install) do_install "$bin" "$asound" "$mesa" "$splash" ;;
 enable)
 	do_install "$bin" "$asound" "$mesa" "$splash"
 	[[ -x $bin_dst ]] || die "$bin_dst missing; not enabling"
-	systemctl enable ember.service ember-side.timer
+	systemctl enable ember.service ember-side.timer ember-monitor.timer
 	echo "enabled: ember starts on tty1 at the next boot (getty@tty1 is dropped while it runs)."
 	echo "to start it now instead: sudo systemctl start ember   (takes DRM master: stop any other instance first)"
 	;;
 disable)
 	systemctl disable ember.service ember-side.timer 2>/dev/null || true
+	systemctl disable --now ember-monitor.timer 2>/dev/null || true
 	echo "disabled: next boot shows the tty1 login prompt again. A running instance keeps running:"
 	echo "  sudo systemctl stop ember && sudo systemctl start getty@tty1"
 	;;
 uninstall)
 	systemctl disable ember.service ember-side.timer 2>/dev/null || true
+	systemctl disable --now ember-monitor.timer 2>/dev/null || true
 	for f in "${files[@]}"; do
 		dst=${f#*:}
 		[[ -e $dst ]] && rm -f "$dst" && echo "  removed $dst"

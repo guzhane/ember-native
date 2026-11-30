@@ -31,6 +31,21 @@ The backend is chosen by `--drm` / `--desktop`. Without either, ember-app picks 
 neither `WAYLAND_DISPLAY` nor `DISPLAY` is set. The user needs the `video` group, and no
 other DRM master can be running (mpv, kmscube, a compositor).
 
+## Health monitor (live service)
+
+`ember-monitor.timer` (installed and turned on by `install-service.sh` while ember.service is
+enabled) samples the running service every 10 min into `~ember/.local/state/ember/monitor.csv`:
+RSS/PSS, threads, fds, CPU time, TCP sockets (total, to the Xtream provider, CLOSE-WAIT),
+ember.db/WAL size, art cache size, restarts and uptime. One line costs a few /proc reads; past
+1 MB the file rotates to `monitor.csv.1`. Read it with:
+
+```sh
+ssh ... 'column -s, -t ~/.local/state/ember/monitor.csv | tail -20'
+```
+
+The 1 h scripted soak that set the baselines: docs/reports/soak/README.md. `--no-cec` keeps
+an ad-hoc test instance off the CEC bus (no address claim, no standby/wake frames).
+
 ## Planes on sun4i-drm (H6, DE3 mixer)
 
 Probed on the dev Pi (kernel 6.18.65). All planes can reach CRTC 51, and every zpos is
