@@ -27,6 +27,7 @@ use drm::control::{framebuffer, Device as _, Event};
 use ember_render::{glow::HasContext, Renderer};
 
 use crate::gl::{Glue, ProcFn};
+use crate::latency;
 use crate::shell::{Exit, Inbox, Shell};
 use crate::Args;
 use gpu::{Bo, Gpu};
@@ -104,6 +105,9 @@ pub fn run(args: Args) -> Result<Exit, String> {
         gpu_timing: std::env::var_os("EMBER_GPU_TIMING").is_some(),
         cpu_mark: cpu_ticks(),
         main_mark: Duration::ZERO,
+        lat_pending: None,
+        lat_queued: None,
+        settle: None,
     };
     eprintln!(
         "ember: frame pipeline {}",
@@ -236,6 +240,11 @@ struct Loop {
     cpu_mark: u64,
     /// This thread's CPU time at the last stats line.
     main_mark: Duration,
+    /// `EMBER_LATENCY`: the keys `pending` / `queued` first show, and the last reported key
+    /// waiting for its images.
+    lat_pending: Option<latency::Frame>,
+    lat_queued: Option<latency::Frame>,
+    settle: Option<latency::Settle>,
 }
 
 /// Per-frame costs for `--stats`: CPU time from draw to commit, and commit to flip
@@ -342,6 +351,7 @@ impl Loop {
                 if now.duration_since(*at) > FLIP_TIMEOUT {
                     eprintln!("ember: page flip timed out");
                     self.pending = None;
+                    self.lat_pending = None;
                     self.commit_queued(out);
                 }
             }
@@ -358,6 +368,7 @@ impl Loop {
                 // draws the whole UI each frame and uses no layer.
                 let c = thread_cpu();
                 self.renderer.warm();
+                self.shell.idle();
                 self.timing.warm += thread_cpu().saturating_sub(c);
             }
 
@@ -451,8 +462,12 @@ impl Loop {
             return;
         };
         let card = &*self.gpu.gbm;
+        let lat = self.lat_queued.take();
         match out.flip(card, fb) {
-            Ok(()) => self.pending = Some((bo, Instant::now())),
+            Ok(()) => {
+                self.pending = Some((bo, Instant::now()));
+                self.lat_pending = lat;
+            }
             Err(e) => {
                 eprintln!("ember: page flip: {e}");
                 self.dirty = true;
@@ -486,6 +501,7 @@ impl Loop {
                     if let Some(v) = self.shell.session() {
                         v.report_swap();
                     }
+                    self.latency_flipped(Some(flip.duration));
                 }
                 // The frame drawn ahead goes to the next vblank right away.
                 self.commit_queued(out);
@@ -522,6 +538,7 @@ impl Loop {
         }
         // A frame drawn ahead for the old mode is not shown.
         self.queued = None;
+        self.lat_queued = None;
         self.modeset_needed = true;
         self.dirty = true;
         Ok(())
@@ -529,6 +546,9 @@ impl Loop {
 
     fn frame(&mut self, out: &mut Output, now: Instant) -> Result<(), String> {
         let cpu0 = thread_cpu();
+        let lat_start = Instant::now();
+        let marks = self.shell.take_latency();
+        let mut lat_video = None;
         let (w, h) = self.gpu.size();
         self.renderer.poll();
         let video = self.shell.session().zip(self.glue.as_ref());
@@ -543,6 +563,7 @@ impl Loop {
             let wall = Instant::now();
             glue.reset_for_video();
             v.render(w, h);
+            lat_video = Some(wall.elapsed());
             self.timing.video_wall += wall.elapsed();
             self.timing.video += thread_cpu().saturating_sub(c);
             if self.gpu_timing {
@@ -564,12 +585,14 @@ impl Loop {
         } else {
             self.renderer.present(w, h)
         };
+        let lat_presented = Instant::now();
         self.timing.submit += t_submit.elapsed();
         if let Some(path) = self.shot_path.take() {
             self.read_back(&path, w, h);
         }
         self.dirty = again || self.shell.animating(now);
 
+        let mut lat_gpu = None;
         if self.gpu_timing {
             // Diagnostic (EMBER_GPU_TIMING=1): block until the GPU has finished the frame,
             // to tell GPU cost apart from the fence wait and scanout in the flip latency.
@@ -578,22 +601,39 @@ impl Loop {
             let t = t.elapsed();
             self.timing.gpu += t;
             self.timing.gpu_max = self.timing.gpu_max.max(t);
+            lat_gpu = Some(t);
         }
         let cpu_swap = thread_cpu();
         let (bo, fb) = self.gpu.swap()?;
         let card = &*self.gpu.gbm;
+        let lat = (!marks.is_empty()).then(|| latency::Frame {
+            marks,
+            start: lat_start,
+            video: lat_video,
+            drawn: t_submit,
+            presented: lat_presented,
+            committed: Instant::now(),
+            gpu: lat_gpu,
+            render: self.renderer.frame_summary(),
+        });
         if self.pending.is_some() {
             // Drawn ahead: committed when the flip in flight completes.
             self.queued = Some((bo, fb));
+            self.lat_queued = lat;
         } else if self.modeset_needed {
             // Blocking: the buffer is on screen when this returns.
             out.modeset(card, fb)?;
             crate::boot::first_frame();
             self.modeset_needed = false;
             self.on_screen = Some(bo);
+            self.lat_pending = lat;
+            self.latency_flipped(None);
         } else {
             match out.flip(card, fb) {
-                Ok(()) => self.pending = Some((bo, Instant::now())),
+                Ok(()) => {
+                    self.pending = Some((bo, Instant::now()));
+                    self.lat_pending = lat;
+                }
                 Err(e) => {
                     // Dropped frame; the next change tries again.
                     eprintln!("ember: page flip: {e}");
@@ -609,6 +649,37 @@ impl Loop {
         self.timing.cpu += t;
         self.timing.cpu_max = self.timing.cpu_max.max(t);
         Ok(())
+    }
+
+    /// `EMBER_LATENCY`: the frame just put on screen. Report the keys it first shows, and
+    /// whether the screen they led to still waits for images.
+    /// `vblank`: the flip event's kernel timestamp (CLOCK_MONOTONIC, like `Instant`), the
+    /// moment the new buffer went to scanout; the loop may read the event later.
+    fn latency_flipped(&mut self, vblank: Option<Duration>) {
+        let now = Instant::now();
+        if let Some(f) = self.lat_pending.take() {
+            let shown = vblank
+                .and_then(|v| monotonic().checked_sub(v))
+                .and_then(|ago| now.checked_sub(ago))
+                .unwrap_or(now);
+            f.report(shown, now);
+            let received = f.marks.iter().map(|m| m.received).min().unwrap_or(now);
+            self.settle = Some(latency::Settle {
+                received,
+                frames: 0,
+            });
+        } else if let Some(s) = &mut self.settle {
+            s.frames += 1;
+        }
+        if let Some(s) = &self.settle {
+            if self.renderer.images_pending() == 0 && !self.shell.busy() {
+                s.report(now);
+                self.settle = None;
+            } else if now - s.received > latency::Settle::LIMIT {
+                eprintln!("latency: not settled after {:?}", latency::Settle::LIMIT);
+                self.settle = None;
+            }
+        }
     }
 
     /// Read the back buffer just drawn, i.e. exactly what the next flip scans out
@@ -699,6 +770,16 @@ fn release_heap() {
     unsafe {
         libc::malloc_trim(0);
     }
+}
+
+/// CLOCK_MONOTONIC now, the clock of DRM event timestamps (and of `Instant` on Linux).
+fn monotonic() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
 /// utime + stime of the whole process (all threads, incl. mpv's), in clock ticks.

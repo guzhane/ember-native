@@ -505,6 +505,12 @@ impl Renderer {
         );
     }
 
+    /// The last frame's draw statistics (pieces, batches, layer use, CPU split of the
+    /// submit), for diagnostics such as the key-latency log.
+    pub fn frame_summary(&self) -> String {
+        self.log_extra()
+    }
+
     fn log_extra(&self) -> String {
         format!(
             " pieces={} batches={} layer={} prefix={} cpu(plan,cull,build,draw)={:.1},{:.1},{:.1},{:.1}",

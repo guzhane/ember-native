@@ -210,12 +210,24 @@ pub fn trex_page(
     dq.year = q.year;
     dq.offset = q.offset;
     dq.limit = q.limit;
+    let t0 = std::time::Instant::now();
     let page = store.trex_search(&dq).map_err(err)?;
+    let t1 = std::time::Instant::now();
     let items = page
         .items
         .iter()
         .map(|c| poster(c, art, Tag::None))
         .collect();
+    if crate::latency::enabled() {
+        eprintln!(
+            "latency: trex page offset {} items {} of {}: search {:.1} ms, art {:.1} ms",
+            q.offset,
+            page.items.len(),
+            page.total,
+            (t1 - t0).as_secs_f64() * 1e3,
+            t1.elapsed().as_secs_f64() * 1e3
+        );
+    }
     Ok((page.total as usize, items))
 }
 

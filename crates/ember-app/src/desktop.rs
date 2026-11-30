@@ -157,22 +157,28 @@ impl Harness {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        let marks = self.shell.take_latency();
         gfx.renderer.poll();
         let video = self.shell.session();
+        let mut lat_video = None;
         if let Some(v) = video {
             // Video first, the UI over it in the same frame.
+            let t = Instant::now();
             gfx.glue.reset_for_video();
             v.render(size.width, size.height);
+            lat_video = Some(t.elapsed());
         }
         gfx.renderer
             .begin(ember_render::scale_for(size.width, size.height));
         self.shell.draw(&mut gfx.renderer, now);
+        let drawn = Instant::now();
         let again = if video.is_some() {
             // Keeps the video frame and draws the UI over it.
             gfx.renderer.present_over(size.width, size.height)
         } else {
             gfx.renderer.present(size.width, size.height)
         };
+        let presented = Instant::now();
         if let Some(path) = self.shot_path.take() {
             let px = gfx.glue.read_back(size.width, size.height);
             match ember_render::save_png(&path, size.width, size.height, &px) {
@@ -190,6 +196,22 @@ impl Harness {
         if let Err(e) = gfx.surface.swap_buffers(&gfx.context) {
             eprintln!("ember: swap buffers: {e}");
         }
+        if !marks.is_empty() {
+            // EMBER_LATENCY: the compositor gives no scanout time here; `flip` is 0 and
+            // `total` ends at the swap.
+            let swapped = Instant::now();
+            crate::latency::Frame {
+                marks,
+                start: now,
+                video: lat_video,
+                drawn,
+                presented,
+                committed: swapped,
+                gpu: None,
+                render: gfx.renderer.frame_summary(),
+            }
+            .report(swapped, swapped);
+        }
         if let Some(v) = self.shell.session() {
             v.report_swap();
         }
@@ -197,6 +219,7 @@ impl Harness {
         if !self.dirty && self.shell.session().is_none() {
             // Going idle: pre-build the renderer's cached layers (see ember-render PERF.md).
             gfx.renderer.warm();
+            self.shell.idle();
         }
     }
 

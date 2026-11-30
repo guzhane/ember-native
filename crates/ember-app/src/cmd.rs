@@ -1,5 +1,6 @@
 //! Line commands on stdin (a FIFO on the Pi, a pipe on the desktop): a key name as for
-//! `--keys`, `shot FILE.png` (read back the next frame sent to the screen) or `quit`. EOF just
+//! `--keys`, `shot FILE.png` (read back the next frame sent to the screen), `mark TEXT` (a
+//! label in the `EMBER_LATENCY` log) or `quit`. EOF just
 //! ends the reader thread.
 
 use std::io::BufRead;
@@ -17,6 +18,11 @@ pub fn spawn_stdin(inbox: Inbox) {
                 let line = line.trim();
                 let msg = match line.split_once(' ') {
                     Some(("shot", p)) => Msg::Shot(p.trim().into()),
+                    Some(("mark", m)) => {
+                        // Labels the latency log (EMBER_LATENCY) for the keys that follow.
+                        eprintln!("latency: mark {}", m.trim());
+                        continue;
+                    }
                     _ if line.is_empty() => continue,
                     _ if line == "quit" || line == "q" => Msg::Quit,
                     _ => match Key::parse(line) {

@@ -99,6 +99,28 @@ thread's CPU split. A frame is drawn only when something changed. Input from oth
 `kms::Remote::key()`, which is the hook for the evdev/CEC crate. Until that crate lands,
 stdin lines do the same job.
 
+## Key latency (`EMBER_LATENCY=1`)
+
+SPEC §8.2 times a key press up to the first frame that shows it. With `EMBER_LATENCY=1` the app
+stamps every key when it reaches the loop's inbox (FIFO or remote thread). The frame that first
+reflects the key carries the stamps to its page flip. The end point is the flip event's kernel
+vblank timestamp, so the time the loop takes to read the event is not counted. One line per key
+(field list in `crates/ember-app/src/latency.rs`):
+
+```
+latency: key=Ok queue 0.1 handle 2.0 wait 0.1 draw 1.7 present 2.8 swap 0.5 flip 23.8 total 31.0 ms (event read +0.1) cpu 1608 MHz at=info:Button(Play)
+```
+
+- `cpu`: the CPU clock when the key arrived.
+- `at`: where the key went (page, or top layer with its focus or open picker). Scripts can
+  check it to make sure they have not drifted.
+- A FIFO line `mark LABEL` labels the keys that follow.
+- `deploy-app.sh` passes `EMBER_LATENCY`, `EMBER_GPU_TIMING` and the `EMBER_RENDER*` switches
+  through.
+
+`EMBER_GPU_TIMING=1` adds the frame's GPU time (glFinish), at the cost of serialising CPU and
+GPU. Results and method: docs/reports/latency.md.
+
 ## Measurements (dev Pi, 2026-11-29, Home screen, 1920x1080@60)
 
 | What | Result |

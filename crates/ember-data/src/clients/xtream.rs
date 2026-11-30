@@ -4,6 +4,7 @@
 //! logged; errors are already masked.
 
 use super::{retry, send_json, ClientError, Result};
+use crate::catalogue::LiveStream;
 use crate::config::XtreamConfig;
 use crate::model::Kind;
 use crate::store::write::TrexEpisodeRow;
@@ -56,6 +57,15 @@ impl Xtream {
 
     /// One `player_api.php` call (3 attempts on transient errors).
     pub async fn api(&self, action: &str, extra: &[(&str, &str)]) -> Result<Value> {
+        self.api_as(action, extra).await
+    }
+
+    /// [`Xtream::api`] decoded into `T` (fields `T` does not have are skipped, not stored).
+    pub async fn api_as<T: serde::de::DeserializeOwned>(
+        &self,
+        action: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<T> {
         let url = format!("{}/player_api.php", self.base);
         retry(3, self.retry_backoff, || {
             let mut q: Vec<(&str, &str)> = vec![
@@ -97,12 +107,14 @@ impl Xtream {
         }
     }
 
-    /// Live channels of one category (all when `None`).
-    pub async fn live_streams(&self, category: Option<&str>) -> Result<Value> {
-        match category {
-            Some(c) => self.api("get_live_streams", &[("category_id", c)]).await,
-            None => self.api("get_live_streams", &[]).await,
-        }
+    /// Live channels of one category (all when `None`), parsed straight into the few fields
+    /// the grid uses (see [`LiveStream`]).
+    pub async fn live_streams(&self, category: Option<&str>) -> Result<Vec<LiveStream>> {
+        let extra: &[(&str, &str)] = match category {
+            Some(c) => &[("category_id", c)],
+            None => &[],
+        };
+        self.api_as("get_live_streams", extra).await
     }
 
     /// `get_short_epg` for one live stream: what is on now and the next `limit` programmes,

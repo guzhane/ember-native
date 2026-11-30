@@ -250,30 +250,47 @@ pub fn sanity_check(
     Ok(())
 }
 
+/// One row of `get_live_streams`, only the fields the grid uses. The all-channels answer is
+/// the provider's biggest (every country, ~15 fields per row): parsed into a generic `Value` it
+/// took ~95 MB of heap on the Pi during the full sync. Typed, the other fields are skipped
+/// while parsing. Fields stay `Value`s because providers mix numbers and strings.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct LiveStream {
+    pub stream_id: Value,
+    pub name: Value,
+    pub num: Value,
+    pub stream_icon: Value,
+    pub category_id: Value,
+    pub epg_channel_id: Value,
+}
+
 /// Live groups (provider order, empty ones dropped) and channels from `get_live_categories`
 /// and `get_live_streams`.
 pub fn live_from(
     categories: &Value,
-    streams: &Value,
+    streams: &[LiveStream],
 ) -> (Vec<(String, String)>, Vec<LiveChannelRow>) {
     let mut channels: Vec<LiveChannelRow> = Vec::new();
     let mut used: HashSet<String> = HashSet::new();
-    for c in streams.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let Some(sid) = num_i64(c.get("stream_id")) else {
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    for c in streams {
+        let Some(sid) = num_i64(Some(&c.stream_id)) else {
             continue;
         };
-        if crate::text::is_separator(s(c, "name")) {
+        let name = c.name.as_str().unwrap_or("");
+        if crate::text::is_separator(name) {
             continue; // "##### TR HABER #####" rows are headings, not channels
         }
-        let group = id_str(c.get("category_id")).unwrap_or_default();
+        let group = id_str(Some(&c.category_id)).unwrap_or_default();
         used.insert(group.clone());
         channels.push(LiveChannelRow {
             stream_id: sid,
-            name: s(c, "name").trim().to_string(),
-            num: num_i64(c.get("num")).unwrap_or(0),
-            icon: s(c, "stream_icon").to_string(),
+            name: name.trim().to_string(),
+            num: num_i64(Some(&c.num)).unwrap_or(0),
+            icon: text(&c.stream_icon),
             group_id: group,
-            epg_id: s(c, "epg_channel_id").to_string(),
+            epg_id: text(&c.epg_channel_id),
         });
     }
     let groups = categories
@@ -418,13 +435,13 @@ mod tests {
         let (g, c) = live_from(
             &json!([{"category_id": "7", "category_name": "UK| NEWS"}, {"category_id": "1258", "category_name": "TR| TURKIYE"},
                     {"category_id": "1260", "category_name": "TR|  HABER KANALLARI"}]),
-            &json!([
+            &rows(json!([
                 {"stream_id": 1, "name": "##### TURKIYE 4K / HD #####", "category_id": "1258"},
                 {"stream_id": 2, "name": "TR| TRT 1 HD", "category_id": "1258"},
                 {"stream_id": 3, "name": "TR| TRT HABER HD", "category_id": "1260"},
                 {"stream_id": 4, "name": "UK| BBC NEWS", "category_id": "7"},
                 {"stream_id": 5, "name": "TR| ATV HD", "category_id": "1258"}
-            ]),
+            ])),
         );
         assert_eq!(c.len(), 4, "separator row dropped");
         let wanted = vec![
@@ -464,9 +481,35 @@ mod tests {
     fn live_groups_skip_empty() {
         let (g, c) = live_from(
             &json!([{"category_id": "1", "category_name": "Sports"}, {"category_id": "2", "category_name": "Empty"}]),
-            &json!([{"stream_id": 5, "name": "Sky Sports F1 HD", "category_id": "1", "num": 3, "stream_icon": "u"}]),
+            &rows(json!([{"stream_id": 5, "name": "Sky Sports F1 HD", "category_id": "1", "num": 3, "stream_icon": "u"}])),
         );
         assert_eq!(g, vec![("1".to_string(), "Sports".to_string())]);
         assert_eq!(c[0].stream_id, 5);
+    }
+
+    fn rows(v: Value) -> Vec<LiveStream> {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn live_rows_mixed_types_and_extra_fields() {
+        // Providers send ids as numbers or strings and many fields the grid never reads.
+        let r = rows(json!([
+            {"num": "12", "name": " TR| TRT 1 ", "stream_type": "live", "stream_id": "41",
+             "stream_icon": "http://i/x.png", "epg_channel_id": "trt1.tr", "added": "1",
+             "category_id": 1258, "custom_sid": null, "tv_archive": 0, "direct_source": "",
+             "tv_archive_duration": 0, "thumbnail": ""},
+            {"name": "no id"},
+            {"stream_id": 42, "name": null, "epg_channel_id": null}
+        ]));
+        let (g, c) = live_from(&json!([{"category_id": 1258, "category_name": "TR"}]), &r);
+        assert_eq!(g, vec![("1258".to_string(), "TR".to_string())]);
+        assert_eq!(c.len(), 2, "a row without stream_id is skipped");
+        assert_eq!(
+            (c[0].stream_id, c[0].num, c[0].name.as_str(), c[0].group_id.as_str()),
+            (41, 12, "TR| TRT 1", "1258")
+        );
+        assert_eq!((c[0].icon.as_str(), c[0].epg_id.as_str()), ("http://i/x.png", "trt1.tr"));
+        assert_eq!((c[1].name.as_str(), c[1].epg_id.as_str()), ("", ""));
     }
 }

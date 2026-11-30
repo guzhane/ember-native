@@ -66,6 +66,9 @@ impl Inbox {
     }
 
     pub fn send(&self, m: Msg) {
+        if matches!(m, Msg::Key(_)) {
+            crate::latency::received();
+        }
         if self.tx.send(m).is_ok() {
             (self.waker)();
         }
@@ -231,6 +234,11 @@ pub struct Shell {
     start_check: Option<(Instant, u8)>,
     /// Standby commands sent (tests).
     standbys: u32,
+    /// `EMBER_LATENCY`: keys handled since the last frame.
+    latency: Vec<crate::latency::Mark>,
+    /// The Trex search index needs (re)building: at start and after a catalogue sync. Done
+    /// in [`Shell::idle`], so no keystroke pays it (~200-330 ms on the Pi).
+    search_stale: bool,
 }
 
 fn minute_now() -> u64 {
@@ -349,6 +357,8 @@ impl Shell {
             power_check: None,
             start_check: None,
             standbys: 0,
+            latency: Vec::new(),
+            search_stale: true,
             loading: opts
                 .loading
                 .then(|| crate::boot::Loading::new(opts.loading_hold)),
@@ -444,7 +454,27 @@ impl Shell {
         };
         for m in msgs {
             match m {
-                Msg::Key(k) => p.dirty |= self.key(k, now),
+                Msg::Key(k) => match crate::latency::take_received() {
+                    None => p.dirty |= self.key(k, now),
+                    Some((received, mhz)) => {
+                        let pumped = Instant::now();
+                        let dirty = self.key(k, now);
+                        p.dirty |= dirty;
+                        let at = self.where_tag();
+                        if dirty {
+                            self.latency.push(crate::latency::Mark {
+                                key: k,
+                                received,
+                                mhz,
+                                pumped,
+                                handled: Instant::now(),
+                                at,
+                            });
+                        } else {
+                            eprintln!("latency: key={k:?} no redraw at={at}");
+                        }
+                    }
+                },
                 Msg::Shot(path) => {
                     p.shot = Some(path);
                     p.dirty = true;
@@ -465,6 +495,65 @@ impl Shell {
     /// True while downloads that a screenshot should wait for are running.
     pub fn busy(&self) -> bool {
         self.art.pending() > 0 || self.art_dirty.is_some()
+    }
+
+    /// Work for an idle loop (nothing to draw, no flip in flight, no video): build the Trex
+    /// search index once Home is up and after each catalogue sync, so the first search or
+    /// filter keystroke doesn't pay it.
+    pub fn idle(&mut self) {
+        if !self.search_stale || self.loading.as_ref().is_some_and(|l| !l.done()) {
+            return;
+        }
+        self.search_stale = false;
+        if let Some(d) = &self.data {
+            let t = Instant::now();
+            match d.store.prepare_search() {
+                Ok(()) if crate::latency::enabled() => eprintln!(
+                    "latency: search index ready in {:.1} ms (idle)",
+                    t.elapsed().as_secs_f64() * 1e3
+                ),
+                Ok(()) => {}
+                Err(e) => eprintln!("ember: search index: {}", scrub(&e)),
+            }
+        }
+    }
+
+    /// Where the keys go now, for the latency log (and scripts that check they did not
+    /// drift): the page, or the top layer with its focus / open picker.
+    fn where_tag(&self) -> String {
+        match self.stack.last() {
+            Some(Layer::Info(s)) => format!("info:{:?}", s.focus()),
+            Some(Layer::LiveGroup { .. }) => "livegroup".into(),
+            Some(Layer::Keyboard(_)) => "keyboard".into(),
+            Some(Layer::Settings(_)) => "settings".into(),
+            Some(Layer::Osd(o)) => {
+                let button = match o.focus() {
+                    ember_ui::osd::Focus::Button(i) => {
+                        o.buttons().get(i).map_or("?".into(), |b| format!("{b:?}"))
+                    }
+                    ember_ui::osd::Focus::Bar => "Bar".into(),
+                };
+                match o.picker() {
+                    Some((kind, row)) => format!("osd:{button}:{kind:?}:{row}"),
+                    None => format!("osd:{button}"),
+                }
+            }
+            None => {
+                let page = format!("{:?}", self.page).to_lowercase();
+                if self.menu.is_some() {
+                    format!("{page}:menu")
+                } else if self.page == Page::Trex && self.trex.picker_open() {
+                    "trex:picker".into()
+                } else {
+                    page
+                }
+            }
+        }
+    }
+
+    /// Keys handled since the last frame (`EMBER_LATENCY`): the next frame reflects them.
+    pub fn take_latency(&mut self) -> Vec<crate::latency::Mark> {
+        std::mem::take(&mut self.latency)
     }
 
     /// The playing session, for the backend to draw video and report swaps.
@@ -1291,6 +1380,10 @@ impl Shell {
         let t = Instant::now();
         // Synchronous: returns once mpv has quit (streams closed, audio device released).
         self.session = None;
+        // mpv's demuxer cache and decoder buffers (100+ MB after a minute of a movie) are freed
+        // now but glibc keeps them in its arenas; hand them back instead of waiting for the next
+        // image batch (soak: 105 MB stayed resident through idle standby after a Live stop).
+        release_heap();
         if let Some(sfx) = &self.sfx {
             sfx.set_muted(false);
         }
@@ -1452,7 +1545,10 @@ impl Shell {
                 self.remap_jellyfin(now);
                 self.remap_home(now);
             }
-            Change::Trex => self.remap_trex(now),
+            Change::Trex => {
+                self.search_stale = true;
+                self.remap_trex(now);
+            }
             Change::Live => self.remap_live(now),
             Change::Details(item) => {
                 let ui = map::ui_ref(&item);
@@ -1888,6 +1984,15 @@ fn report(item: &ItemRef, s: &Session, paused: bool) -> PlaybackReport {
         position_secs: s.position(),
         paused,
         play_session_id: s.play_session_id.clone(),
+    }
+}
+
+/// `malloc_trim`: return freed heap to the kernel (glibc only).
+fn release_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only walks glibc's own arenas; any thread may call it.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

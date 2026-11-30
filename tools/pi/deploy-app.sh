@@ -15,7 +15,8 @@
 # A running instance takes commands on its stdin FIFO, one per line:
 #   ssh ... 'echo down > ~/ember-app/cmd'      # key names as for --keys
 #   ssh ... 'echo "shot /tmp/s.png" > ~/ember-app/cmd'   # read back the next frame
-# and logs to ~/ember-app/ember-app.log.
+# and logs to ~/ember-app/ember-app.log. The EMBER_* debug switches listed under `run` below
+# are passed on when set (EMBER_LATENCY=1 tools/pi/deploy-app.sh run ...).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 host=${HOST:-ember@192.168.1.140}
@@ -59,6 +60,12 @@ if [[ ${1:-} == --system-mesa ]]; then
 fi
 extra=""
 [[ $# -gt 0 ]] && extra=$(printf '%q ' "$@")
+# Debug switches set here reach the app: EMBER_LATENCY=1 (key-to-flip log), EMBER_KMS,
+# EMBER_GPU_TIMING, EMBER_RENDER, EMBER_RENDER_LOG, EMBER_RENDER_PROF (docs/pi-app.md).
+envs=""
+for v in EMBER_LATENCY EMBER_KMS EMBER_GPU_TIMING EMBER_RENDER EMBER_RENDER_LOG EMBER_RENDER_PROF; do
+	[[ -n ${!v:-} ]] && envs+="$v=$(printf '%q' "${!v}") "
+done
 # Also between restarts: with Restart=always the unit sits in "activating" while no sink is connected.
 pi 'case $(systemctl is-active ember.service) in active | activating | deactivating | reloading)
 	sudo -n systemctl stop ember.service && echo "stopped ember.service" ;; esac'
@@ -67,5 +74,5 @@ pi 'case $(systemctl is-active ember.service) in active | activating | deactivat
 # subshell that keeps ssh's stdout open, and ssh would never return.
 pi "cd ~/$dir && rm -f cmd && mkfifo cmd || exit 1
 	$mesa
-	nohup ./ember-app --drm --sample-dir img $extra<>cmd >ember-app.log 2>&1 &
+	$envs nohup ./ember-app --drm --sample-dir img $extra<>cmd >ember-app.log 2>&1 &
 	echo \$! > ember-app.pid; sleep 2; cat ember-app.log; echo pid \$(cat ember-app.pid)"

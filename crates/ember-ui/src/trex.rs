@@ -243,6 +243,11 @@ impl TrexScreen {
         }
     }
 
+    /// Whether the Category / Year list is open (diagnostics).
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
     /// The active tab: `Kind::Movie` or `Kind::Show`.
     pub fn kind(&self) -> Kind {
         kind_of(self.tab)

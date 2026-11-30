@@ -13,6 +13,7 @@ mod gl;
 mod idle;
 #[cfg(target_os = "linux")]
 mod kms;
+mod latency;
 mod map;
 mod playback;
 mod sample;

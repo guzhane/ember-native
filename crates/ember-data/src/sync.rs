@@ -435,6 +435,19 @@ async fn handle(eng: Rc<Engine>, req: Request) {
     if let Some(store) = eng.store() {
         let _ = store.checkpoint();
     }
+    release_heap();
+}
+
+/// Give the heap the sync just freed back to the kernel. glibc keeps freed memory in its
+/// arenas: after a full sync (provider listings, JSON trees, the catalogue rebuild) ~200 MB
+/// stayed resident on the Pi until something else trimmed (the soak, docs/reports/soak/),
+/// i.e. all night after the 05:00 sync. A few ms, once per pass.
+fn release_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only walks glibc's own arenas; any thread may call it.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 async fn handle_inner(eng: Rc<Engine>, req: Request) {
@@ -497,6 +510,7 @@ const EPG_RETRY_SECS: i64 = 20 * 60;
 
 async fn epg(eng: Rc<Engine>) {
     epg_pass(&eng).await;
+    release_heap();
 }
 
 /// One Live TV guide pass (see [`crate::epg::sync_guide`]); nothing when one is running.
@@ -752,6 +766,7 @@ async fn full(eng: Rc<Engine>) {
         let _ = store.checkpoint();
     }
     eng.full_running.set(false);
+    release_heap();
 }
 
 async fn full_inner(eng: &Rc<Engine>) {
