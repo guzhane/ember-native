@@ -194,15 +194,23 @@ impl Config {
                 // it, 24p video plus the OSD missed the vblank and dropped ~4 frames/s. The
                 // output is 8 bit and so is the decoded NV12.
                 set("dither-depth", "no");
+                // HDR10/PQ tone-mapping: mpv's default `auto` (spline/bt.2390 + perceptual gamut
+                // mapping + peak computation) pushes Mali-T720 past the 41.7 ms 24p budget and
+                // stutters on HDR titles. Cheap algebraic tone-mapping keeps HDR->SDR smooth.
+                set("hdr-compute-peak", "no");
+                set("tone-mapping", "reinhard");
+                set("gamut-mapping-mode", "clip");
                 if self.video == VideoOutput::Native {
                     // Only for mpv's own vo=gpu (phase 0). Through the render API on ES 2.0 mpv
                     // has no "rgba8" format and only warns ("FBO format 'rgba8' not found").
                     set("fbo-format", "rgba8");
                 }
-                // sun4i-drm stacks the primary plane above the overlay: video goes on the
-                // primary plane, mpv's (and ember's) GL drawing on the overlay.
-                set("drm-draw-plane", "overlay");
-                set("drm-drmprime-video-plane", "primary");
+                // Allwinner H6 DE3: plane 0 (ID 33) is the YUV VI layer (z0); plane 2 (ID 43) is
+                // the ARGB UI/OSD overlay (z2). v4l2request-overlay puts decoded frames directly
+                // on plane 33 (zero GPU shader work, fixing 50/60 fps and HDR10 frame drops).
+                set("gpu-hwdec-interop", "v4l2request-overlay");
+                set("drm-drmprime-video-plane", "0");
+                set("drm-draw-plane", "2");
                 set("audio-device", "alsa/ember_hdmi");
             }
         }
@@ -348,7 +356,9 @@ mod tests {
         assert_eq!(get(&o, "audio-device"), Some("alsa/ember_hdmi"));
         assert_eq!(get(&o, "audio-spdif"), Some("ac3,eac3"));
         assert_eq!(get(&o, "af"), Some(AC3_REENCODE_FILTER));
-        assert_eq!(get(&o, "drm-drmprime-video-plane"), Some("primary"));
+        assert_eq!(get(&o, "gpu-hwdec-interop"), Some("v4l2request-overlay"));
+        assert_eq!(get(&o, "drm-drmprime-video-plane"), Some("0"));
+        assert_eq!(get(&o, "drm-draw-plane"), Some("2"));
         let native = Config::new(Profile::Pi, VideoOutput::Native).options();
         assert_eq!(get(&native, "gpu-context"), Some("drm"));
         assert_eq!(get(&native, "fbo-format"), Some("rgba8"));

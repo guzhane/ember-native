@@ -17,7 +17,7 @@ mod gpu;
 mod output;
 mod wake;
 
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -75,6 +75,14 @@ pub fn run(args: Args) -> Result<Exit, String> {
     let glue = proc.as_ref().map(Glue::new);
 
     crate::cmd::spawn_stdin(inbox.clone());
+    shell.set_drm_display(ember_player::DrmDisplay {
+        fd: gpu.gbm.as_fd().as_raw_fd(),
+        crtc_id: out.crtc_id() as i32,
+        connector_id: out.connector_id() as i32,
+        render_fd: -1,
+        draw_width: w as i32,
+        draw_height: h as i32,
+    });
     shell.start(inbox, rx, proc);
     let uevents = Uevents::open()
         .map_err(|e| eprintln!("ember: no hotplug events: {e}"))
@@ -98,6 +106,7 @@ pub fn run(args: Args) -> Result<Exit, String> {
         hist_all: Hist::default(),
         hist_half: Hist::default(),
         modeset_needed: true,
+        had_video: false,
         dirty: true,
         shot_path: None,
         next_stats: Instant::now(),
@@ -231,6 +240,9 @@ struct Loop {
     /// The same for half-rate frames (should be all 2v).
     hist_half: Hist,
     modeset_needed: bool,
+    /// True while a playback session was active on the previous frame; used to turn off the
+    /// hardware video plane (plane 33) atomically on the first UI frame after playback stops.
+    had_video: bool,
     dirty: bool,
     shot_path: Option<PathBuf>,
     next_stats: Instant,
@@ -535,6 +547,14 @@ impl Loop {
             self.queued = None;
             self.on_screen = None;
             self.gpu.resize(w as u32, h as u32)?;
+            self.shell.set_drm_display(ember_player::DrmDisplay {
+                fd: self.gpu.gbm.as_fd().as_raw_fd(),
+                crtc_id: out.crtc_id() as i32,
+                connector_id: out.connector_id() as i32,
+                render_fd: -1,
+                draw_width: w as i32,
+                draw_height: h as i32,
+            });
         }
         // A frame drawn ahead for the old mode is not shown.
         self.queued = None;
@@ -552,8 +572,15 @@ impl Loop {
         let (w, h) = self.gpu.size();
         self.renderer.poll();
         let video = self.shell.session().zip(self.glue.as_ref());
+        let raw_req = if video.is_some() {
+            output::RawAtomicReq::new()
+        } else {
+            None
+        };
         if let Some((v, glue)) = video {
-            // Video first, the UI over it, one frame on one plane.
+            // Hardware video goes straight onto plane 33 (z0) via `raw_req`; plane 43 (z2) is
+            // cleared transparent so video shines through under subtitles and the OSD.
+            self.had_video = true;
             if self.gpu_timing {
                 let t = Instant::now();
                 self.gpu.finish();
@@ -562,7 +589,14 @@ impl Loop {
             let c = thread_cpu();
             let wall = Instant::now();
             glue.reset_for_video();
+            glue.clear_transparent();
+            if let Some(req) = &raw_req {
+                unsafe { v.set_atomic_request(req.as_ptr()) };
+            }
             v.render(w, h);
+            if raw_req.is_some() {
+                unsafe { v.set_atomic_request(std::ptr::null_mut()) };
+            }
             lat_video = Some(wall.elapsed());
             self.timing.video_wall += wall.elapsed();
             self.timing.video += thread_cpu().saturating_sub(c);
@@ -629,8 +663,19 @@ impl Loop {
             self.lat_pending = lat;
             self.latency_flipped(None);
         } else {
-            match out.flip(card, fb) {
+            let disable_video = video.is_none() && self.had_video;
+            let flip_res = if let Some(req) = &raw_req {
+                out.flip_raw(card, fb, req)
+            } else if disable_video {
+                out.flip_and_disable_others(card, fb)
+            } else {
+                out.flip(card, fb)
+            };
+            match flip_res {
                 Ok(()) => {
+                    if disable_video {
+                        self.had_video = false;
+                    }
                     self.pending = Some((bo, Instant::now()));
                     self.lat_pending = lat;
                 }

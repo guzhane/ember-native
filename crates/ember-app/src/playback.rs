@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ember_player::{
-    AudioOutput, Config, Event, LoadRequest, Player, Profile, RenderContext, Snapshot, TrackKind,
-    VideoOutput,
+    AudioOutput, Config, DrmDisplay, Event, LoadRequest, Player, Profile, RenderContext, Snapshot,
+    TrackKind, VideoOutput,
 };
 use ember_ui::osd::{PlaybackState, Track};
 use ember_ui::ItemRef;
@@ -52,6 +52,8 @@ pub struct Start {
     pub known_duration: f64,
     /// Provider host, user names, passwords, tokens: scrubbed from every mpv log and error.
     pub secrets: Vec<String>,
+    /// Pi KMS backend: DRM display for zero-copy `v4l2request-overlay` plane scanout.
+    pub drm: Option<DrmDisplay>,
 }
 
 /// Dropping a session is the one way playback ends: `mpv_terminate_destroy` (via the player's
@@ -91,9 +93,22 @@ impl Session {
         player.set_wakeup_callback(move || w());
         let proc = proc.clone();
         let w = wake.clone();
-        let render =
-            RenderContext::new_gl(&player, move |name| proc(name), Some(Box::new(move || w())))
-                .map_err(|e| e.to_string())?;
+        let render = match s.drm {
+            Some(drm) => unsafe {
+                RenderContext::new_drm(
+                    &player,
+                    move |name| proc(name),
+                    Some(Box::new(move || w())),
+                    drm,
+                )
+            },
+            None => RenderContext::new_gl(
+                &player,
+                move |name| proc(name),
+                Some(Box::new(move || w())),
+            ),
+        }
+        .map_err(|e| e.to_string())?;
         player.load(s.load).map_err(|e| e.to_string())?;
         let now = Instant::now();
         Ok(Session {
@@ -156,6 +171,15 @@ impl Session {
             if let Err(e) = r.render(0, w as i32, h as i32, true) {
                 eprintln!("ember: video render: {e}");
             }
+        }
+    }
+
+    /// Pi: set the `drmModeAtomicReq *` that mpv adds its hardware video-plane properties to
+    /// during the next [`Session::render`].
+    #[allow(dead_code)]
+    pub unsafe fn set_atomic_request(&self, req: *mut std::ffi::c_void) {
+        if let Some(r) = &self.render {
+            r.set_atomic_request(req);
         }
     }
 

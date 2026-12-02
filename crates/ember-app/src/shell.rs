@@ -213,6 +213,7 @@ pub struct Shell {
     #[cfg(target_os = "linux")]
     input: Option<ember_input::Input>,
     gl: Option<ProcFn>,
+    drm_display: Option<ember_player::DrmDisplay>,
     audio: AudioOutput,
     exit: Option<Exit>,
     last_minute: u64,
@@ -347,6 +348,7 @@ impl Shell {
             #[cfg(target_os = "linux")]
             input: None,
             gl: None,
+            drm_display: None,
             audio,
             exit: None,
             last_minute: minute_now(),
@@ -370,6 +372,12 @@ impl Shell {
 
     /// Start the helper threads (art downloads, sync, sounds, remotes), apply `--keys` and
     /// `--play`. `gl` is the context's `get_proc_address`, needed for video.
+    /// Pi KMS backend: register the DRM display for zero-copy `v4l2request-overlay` scanout.
+    #[allow(dead_code)]
+    pub fn set_drm_display(&mut self, drm: ember_player::DrmDisplay) {
+        self.drm_display = Some(drm);
+    }
+
     pub fn start(&mut self, inbox: Inbox, rx: Receiver<Msg>, gl: Option<ProcFn>) {
         let now = Instant::now();
         if let Some(d) = &self.data {
@@ -1285,6 +1293,7 @@ impl Shell {
             audio: playback::ui_audio(self.audio),
             known_duration: duration,
             secrets: self.secrets(),
+            drm: self.drm_display,
         };
         match Session::start(start, &gl, waker) {
             Ok(s) => {

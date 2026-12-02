@@ -48,6 +48,17 @@ impl Glue {
         }
     }
 
+    /// Clear the default framebuffer to transparent so a hardware video plane underneath
+    /// (DRM plane 33, z0) shows through where neither subtitles nor the OSD draw.
+    #[allow(dead_code)]
+    pub fn clear_transparent(&self) {
+        let gl = &self.gl;
+        unsafe {
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+    }
+
     /// Top-down RGBA of the default framebuffer (`w` x `h`), i.e. what the next swap shows.
     pub fn read_back(&self, w: u32, h: u32) -> Vec<u8> {
         let stride = w as usize * 4;

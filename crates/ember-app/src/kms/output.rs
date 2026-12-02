@@ -431,6 +431,16 @@ impl Output {
         self.plane
     }
 
+    #[allow(dead_code)]
+    pub fn crtc_id(&self) -> u32 {
+        u32::from(self.crtc)
+    }
+
+    #[allow(dead_code)]
+    pub fn connector_id(&self) -> u32 {
+        u32::from(self.connector)
+    }
+
     /// Full modeset showing `fb` on the UI plane, blocking until it is on screen.
     pub fn modeset(&mut self, card: &Card, fb: framebuffer::Handle) -> Result<(), String> {
         let first = self.black.is_none();
@@ -519,6 +529,51 @@ impl Output {
         )
     }
 
+    /// Show `fb` on the UI plane while also switching off every other plane (e.g. plane 33 after
+    /// hardware video playback stops), atomically on the next vblank.
+    #[allow(dead_code)]
+    pub fn flip_and_disable_others(
+        &self,
+        card: &Card,
+        fb: framebuffer::Handle,
+    ) -> std::io::Result<()> {
+        let mut req = AtomicModeReq::new();
+        req.add_property(
+            self.plane,
+            self.plane_props[&self.plane]["FB_ID"],
+            property::Value::Framebuffer(Some(fb)),
+        );
+        let (w, h) = self.size();
+        for &p in &self.others {
+            match &self.black {
+                Some((_, black)) if Some(p) == self.primary => {
+                    self.place(&mut req, p, Some(*black), w, h)
+                }
+                _ => self.place(&mut req, p, None, w, h),
+            }
+        }
+        card.atomic_commit(
+            AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT,
+            req,
+        )
+    }
+
+    /// Commit a `libdrm` atomic request that mpv (`v4l2request-overlay`) populated with the
+    /// hardware video plane's properties, adding our UI plane's `FB_ID` so both flip together.
+    #[allow(dead_code)]
+    pub fn flip_raw(
+        &self,
+        card: &Card,
+        fb: framebuffer::Handle,
+        req: &RawAtomicReq,
+    ) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let fb_prop = u32::from(self.plane_props[&self.plane]["FB_ID"]);
+        req.add_property(u32::from(self.plane), fb_prop, u32::from(fb) as u64);
+        // DRM_MODE_PAGE_FLIP_EVENT (0x01) | DRM_MODE_ATOMIC_NONBLOCK (0x0200)
+        req.commit(card.as_fd().as_raw_fd(), 0x0201)
+    }
+
     /// Full-screen placement of `fb` on plane `p`, or switch `p` off.
     fn place(
         &self,
@@ -546,6 +601,94 @@ impl Output {
         req.add_property(p, props["CRTC_Y"], SignedRange(0));
         req.add_property(p, props["CRTC_W"], UnsignedRange(w as u64));
         req.add_property(p, props["CRTC_H"], UnsignedRange(h as u64));
+    }
+}
+
+/// Thin RAII wrapper over libdrm's `drmModeAtomicReq`, loaded via `dlopen("libdrm.so.2")` so
+/// cross-builds need no extra `-ldrm` link dependency. Lets libmpv (`MPV_RENDER_PARAM_DRM_DISPLAY_V2`)
+/// add hardware video-plane properties to the same atomic commit that flips our UI plane.
+#[allow(dead_code)]
+pub struct RawAtomicReq {
+    ptr: *mut std::ffi::c_void,
+    lib: &'static LibDrm,
+}
+
+#[allow(dead_code)]
+struct LibDrm {
+    alloc: unsafe extern "C" fn() -> *mut std::ffi::c_void,
+    free: unsafe extern "C" fn(*mut std::ffi::c_void),
+    add_prop: unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32, u64) -> std::os::raw::c_int,
+    commit: unsafe extern "C" fn(
+        std::os::raw::c_int,
+        *mut std::ffi::c_void,
+        u32,
+        *mut std::ffi::c_void,
+    ) -> std::os::raw::c_int,
+}
+
+#[allow(dead_code)]
+fn libdrm() -> Option<&'static LibDrm> {
+    static LIB: std::sync::OnceLock<Option<LibDrm>> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| unsafe {
+        let mut h = libc::dlopen(c"libdrm.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if h.is_null() {
+            h = libc::dlopen(c"libdrm.so.2".as_ptr(), libc::RTLD_NOW);
+        }
+        if h.is_null() {
+            return None;
+        }
+        let alloc = libc::dlsym(h, c"drmModeAtomicAlloc".as_ptr());
+        let free = libc::dlsym(h, c"drmModeAtomicFree".as_ptr());
+        let add_prop = libc::dlsym(h, c"drmModeAtomicAddProperty".as_ptr());
+        let commit = libc::dlsym(h, c"drmModeAtomicCommit".as_ptr());
+        if alloc.is_null() || free.is_null() || add_prop.is_null() || commit.is_null() {
+            return None;
+        }
+        Some(LibDrm {
+            alloc: std::mem::transmute(alloc),
+            free: std::mem::transmute(free),
+            add_prop: std::mem::transmute(add_prop),
+            commit: std::mem::transmute(commit),
+        })
+    })
+    .as_ref()
+}
+
+#[allow(dead_code)]
+impl RawAtomicReq {
+    pub fn new() -> Option<RawAtomicReq> {
+        let lib = libdrm()?;
+        let ptr = unsafe { (lib.alloc)() };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(RawAtomicReq { ptr, lib })
+        }
+    }
+
+    pub fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.ptr
+    }
+
+    pub fn add_property(&self, object_id: u32, property_id: u32, value: u64) {
+        unsafe {
+            (self.lib.add_prop)(self.ptr, object_id, property_id, value);
+        }
+    }
+
+    pub fn commit(&self, fd: i32, flags: u32) -> std::io::Result<()> {
+        let r = unsafe { (self.lib.commit)(fd, self.ptr, flags, std::ptr::null_mut()) };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(-r))
+        }
+    }
+}
+
+impl Drop for RawAtomicReq {
+    fn drop(&mut self) {
+        unsafe { (self.lib.free)(self.ptr) }
     }
 }
 
