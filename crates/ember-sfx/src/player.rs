@@ -18,6 +18,10 @@ pub(crate) const WAIT_MS: u32 = 10;
 /// No frame accepted for this long means the sink has stopped consuming (HDMI unplugged, clock
 /// gone): close the device instead of holding it.
 pub(crate) const STALL: Duration = Duration::from_millis(750);
+/// 18 kHz sine at -54 dBFS (amp = 64) for 48 kHz PCM (exact 8-frame period, 3 cycles / 8 frames).
+/// Inaudible to humans, but non-zero so HDMI soundbars with digital auto-mute gates (Grundig
+/// DSB5000) unlock and stay awake instead of swallowing short 80 ms UI ticks.
+const KEEPALIVE_TABLE: [i16; 8] = [0, 45, -64, 45, 0, -45, 64, -45];
 
 /// What a write can report besides progress.
 #[derive(Debug)]
@@ -57,6 +61,8 @@ pub(crate) struct Player {
     /// Frames of silence still to write before any sound, after a fresh open
     /// ([`Config::preroll`]).
     preroll_left: usize,
+    /// Frame phase into [`KEEPALIVE_TABLE`].
+    keepalive_phase: usize,
     /// The last mute state acted on, so each transition is logged once.
     muted_seen: bool,
     /// A stall was logged and the device has not made progress since.
@@ -85,6 +91,7 @@ impl Player {
             last_error: String::new(),
             retry_at: None,
             preroll_left: 0,
+            keepalive_phase: 0,
             muted_seen: false,
             stall_logged: false,
         }
@@ -131,6 +138,12 @@ impl Player {
                 if self.muted_seen && !self.shared.lock().muted {
                     self.muted_seen = false;
                     eprintln!("ember-sfx: {}: unmuted", self.config.device);
+                    // On sinks that need a silence pre-roll (HDMI soundbars switching back from
+                    // compressed bitstream to PCM), open immediately so the silence runs while
+                    // the user returns to the UI, instead of delaying or crackling on the first tap.
+                    if !self.config.preroll.is_zero() {
+                        self.ensure_open();
+                    }
                 }
             }
         }
@@ -224,11 +237,20 @@ impl Player {
             }
             self.pending.resize(out.period() * CHANNELS, 0);
             if self.preroll_left > 0 {
-                // Pre-roll: silence; queued sounds wait in the mixer.
+                // Pre-roll: silence (or keepalive); queued sounds wait in the mixer.
                 self.pending.fill(0);
                 self.preroll_left = self.preroll_left.saturating_sub(out.period());
             } else {
                 self.mixer.fill(&mut self.pending, self.config.gain);
+            }
+            if self.config.keepalive {
+                for frame in self.pending.chunks_exact_mut(CHANNELS) {
+                    let k = KEEPALIVE_TABLE[self.keepalive_phase & 7];
+                    self.keepalive_phase = self.keepalive_phase.wrapping_add(1);
+                    for s in frame {
+                        *s = s.saturating_add(k);
+                    }
+                }
             }
             self.pending_off = 0;
         }

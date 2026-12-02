@@ -76,6 +76,9 @@ pub struct Announcer {
     attempt: usize,
     /// Announce when the adapter next becomes ready, if that happens before this instant.
     on_ready_until: Option<Instant>,
+    /// Whether the `on_ready_until` announce should be power-gated (`true` for start/request,
+    /// `false` for `wake`).
+    on_ready_gated: bool,
     /// Earliest next key-triggered announce.
     next_user: Option<Instant>,
     /// The pending announce needs the TV to report "on" first (see **Power gate**).
@@ -93,6 +96,7 @@ impl Announcer {
             due: None,
             attempt: 0,
             on_ready_until: at_start.then(|| now + START_WINDOW),
+            on_ready_gated: true,
             next_user: None,
             gated: false,
             power_wait: None,
@@ -114,7 +118,7 @@ impl Announcer {
         if ready {
             if self.on_ready_until.take().is_some_and(|t| now <= t) {
                 self.attempt = 0;
-                self.gated = true;
+                self.gated = self.on_ready_gated;
                 self.schedule(now);
             }
         } else {
@@ -201,6 +205,7 @@ impl Announcer {
             self.gated = true;
         } else {
             self.on_ready_until = Some(now + START_WINDOW);
+            self.on_ready_gated = true;
         }
     }
 
@@ -221,6 +226,7 @@ impl Announcer {
             self.announce_now(now);
         }
         self.on_ready_until = Some(now + WAKE_WINDOW);
+        self.on_ready_gated = false;
     }
 
     /// What to send now.
@@ -456,20 +462,18 @@ mod tests {
         // Wake: ungated, now; nothing without an address.
         a.wake(false, t0 + ms(200));
         assert_eq!(a.deadline(), None);
-        // ... but the address coming back (hotplug) within the window announces.
+        // ... but the address coming back (hotplug) within the window announces ungated.
         let mut b = Announcer::new(false, t0);
         b.suppress();
         b.wake(false, t0);
         b.ready_changed(true, t0 + ms(4000));
-        assert_eq!(b.take_due(true, t0 + ms(4500)), Due::QueryPower);
+        assert_eq!(b.take_due(true, t0 + ms(4500)), Due::Announce);
         a.wake(true, t0 + ms(300));
         assert_eq!(a.take_due(true, t0 + ms(300)), Due::Announce);
-        // The TV powering up drops our address: announce again on the reconnect (it's on now).
+        // The TV powering up drops our address: announce again ungated on the reconnect.
         a.ready_changed(false, t0 + ms(1000));
         a.ready_changed(true, t0 + ms(3000));
-        assert_eq!(a.take_due(true, t0 + ms(3500)), Due::QueryPower);
-        a.power_status(true, t0 + ms(3600));
-        assert_eq!(a.take_due(true, t0 + ms(3600)), Due::Announce);
+        assert_eq!(a.take_due(true, t0 + ms(3500)), Due::Announce);
     }
 
     #[test]

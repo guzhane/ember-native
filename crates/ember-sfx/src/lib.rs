@@ -83,6 +83,9 @@ pub struct Config {
     /// sound, so without it the first tap after the device was closed was swallowed and UI
     /// sounds seemed to come and go. Delays only that first sound.
     pub preroll: Duration,
+    /// Mix an inaudible 18 kHz -54 dBFS keepalive tone into preroll and idle periods so HDMI
+    /// soundbars with digital auto-mute gates (e.g. Grundig DSB5000) unlock and stay awake.
+    pub keepalive: bool,
 }
 
 impl Default for Config {
@@ -92,6 +95,7 @@ impl Default for Config {
             gain: 1.0,
             idle_close: Duration::from_secs(3),
             preroll: Duration::ZERO,
+            keepalive: false,
         }
     }
 }
@@ -101,11 +105,17 @@ impl Config {
     pub fn pi() -> Config {
         Config {
             device: "ember_hdmi".into(),
+            // The bundled UI WAVs are recorded very quiet (cursor.wav is -36.5 dBFS RMS), which
+            // falls below the Grundig DSB5000's audible floor at 1.0. +11 dB keeps click.wav below
+            // -7 dBFS peak (plenty of headroom) while making ticks crisp.
+            gain: 3.5,
             // A burst of navigation reuses the open (locked) stream; once it closes, the next
             // sound pays the pre-roll. Nothing is held while muted (playback, display asleep).
-            idle_close: Duration::from_secs(20),
-            preroll: Duration::from_millis(400),
-            ..Config::default()
+            idle_close: Duration::from_secs(60),
+            // 1.2 s of keepalive wakes the Grundig DSB5000 from auto-mute (and lets it drop Dolby
+            // bitstream lock cleanly after playback) before the first tap arrives.
+            preroll: Duration::from_millis(1200),
+            keepalive: true,
         }
     }
 }

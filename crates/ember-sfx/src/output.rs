@@ -6,9 +6,10 @@ use crate::{CHANNELS, RATE};
 use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
 
-/// ~5 ms periods, ~21 ms buffer: a tap sounds within a frame of the key press.
-const PERIOD_FRAMES: i64 = 256;
-const BUFFER_FRAMES: i64 = 1024;
+/// ~10.6 ms periods, ~42 ms buffer: still under one 60 Hz frame of latency, with extra headroom
+/// against underruns/crackles on the Pi's HDMI I2S FIFO.
+const PERIOD_FRAMES: i64 = 512;
+const BUFFER_FRAMES: i64 = 2048;
 
 struct Out {
     pcm: PCM,
