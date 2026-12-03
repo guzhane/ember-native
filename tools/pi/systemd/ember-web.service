@@ -1,0 +1,39 @@
+# ember-web: HTTP/JSON backend for LG webOS and LAN browsers.
+# Installed by tools/pi/install-web.sh; hangs off ember-side.target (triggered 30 s after boot by
+# ember-side.timer) and runs inside ember_side.slice so it never slows down ember.service boot or
+# competes with HDMI playback. See docs/webos.md and tools/pi/systemd/side-service.conf.example.
+[Unit]
+Description=Ember web API and LG webOS backend
+After=ember.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=ember
+Group=ember
+WorkingDirectory=~
+# Optional overrides (EMBER_WEB_BIND, EMBER_WEB_DIR, EMBER_WEB_ARGS) live in /etc/ember/web.env.
+Environment=EMBER_WEB_BIND=0.0.0.0:8097
+Environment=EMBER_WEB_DIR=/usr/share/ember/web
+EnvironmentFile=-/etc/ember/web.env
+# Pass --web-dir only when the directory exists so API-only installs start cleanly.
+ExecStart=/bin/sh -c 'set -- --bind "${EMBER_WEB_BIND:-0.0.0.0:8097}"; [ -n "${EMBER_WEB_DIR:-}" ] && [ -d "$EMBER_WEB_DIR" ] && set -- "$@" --web-dir "$EMBER_WEB_DIR"; exec /usr/local/bin/ember-web "$@" ${EMBER_WEB_ARGS:-}'
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ember-web
+# Side-service priority and caps inside ember_side.slice (yields CPU, I/O and RAM to ember.service).
+Slice=ember_side.slice
+Nice=10
+CPUWeight=20
+IOWeight=20
+IOSchedulingClass=idle
+MemoryHigh=64M
+MemoryMax=96M
+OOMScoreAdjust=500
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+
+[Install]
+WantedBy=ember-side.target

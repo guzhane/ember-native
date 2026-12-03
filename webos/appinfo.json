@@ -1,0 +1,17 @@
+{
+  "id": "com.ember.tv",
+  "version": "0.1.0",
+  "vendor": "Ember",
+  "type": "web",
+  "main": "index.html",
+  "title": "Ember",
+  "icon": "icon80.png",
+  "largeIcon": "icon130.png",
+  "iconColor": "#14171C",
+  "bgColor": "#14171C",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true,
+  "handlesRelaunch": true,
+  "supportQuickStart": true,
+  "requiredACG": []
+}

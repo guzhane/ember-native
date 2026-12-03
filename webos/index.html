@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1920, initial-scale=1.0, user-scalable=no">
+  <title>Ember</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="stage">
+    <!-- Browse & Modal UI: hidden (display:none) during video playback to free TV GPU/RAM -->
+    <div id="browse-root">
+      <div id="page-root"></div>
+
+      <header id="top-nav" aria-label="Primary Navigation">
+        <div class="nav-pills" id="nav-pills">
+          <div class="nav-pill" data-nav="0">Home</div>
+          <div class="nav-pill" data-nav="1">Jellyfin</div>
+          <div class="nav-pill" data-nav="2">Trex</div>
+          <div class="nav-pill" data-nav="3">Live TV</div>
+        </div>
+        <div class="nav-right">
+          <div id="nav-clock"></div>
+          <div class="nav-gear" id="nav-gear" data-nav="4" title="Settings">
+            <img src="assets/icons/gear.png" alt="Settings" width="24" height="24">
+          </div>
+        </div>
+      </header>
+
+      <div id="info-overlay" class="overlay is-hidden"></div>
+      <div id="modal-overlay" class="overlay is-hidden"></div>
+      <div id="keyboard-overlay" class="overlay is-hidden"></div>
+      <div id="settings-overlay" class="overlay is-hidden"></div>
+      <div id="toast" class="toast is-hidden"></div>
+    </div>
+
+    <!-- Video Player & Ember OSD (1:1 to ember-ui/src/osd/mod.rs) -->
+    <div id="player-root" class="is-hidden">
+      <video id="video-el" autoplay playsinline preload="auto"></video>
+      <div id="player-spinner" class="player-spinner is-hidden">
+        <div class="ember-dots"><span class="ember-dot d1"></span><span class="ember-dot d2"></span><span class="ember-dot d3"></span></div>
+      </div>
+      <div id="player-error" class="player-error is-hidden"></div>
+
+      <div id="osd" class="osd is-hidden">
+        <div class="osd-top-scrim"></div>
+        <div class="osd-bottom-scrim"></div>
+        <div id="osd-clock" class="osd-clock"></div>
+
+        <div id="osd-info" class="osd-info">
+          <div id="osd-title" class="osd-title"></div>
+          <div id="osd-subline" class="osd-subline">
+            <span id="osd-subtitle" class="osd-subtitle"></span>
+            <span id="osd-fileinfo" class="osd-fileinfo"></span>
+          </div>
+          <div id="osd-bar-wrap" class="osd-bar-wrap">
+            <div class="osd-bar-track">
+              <div id="osd-bar-buf" class="osd-bar-buf"></div>
+              <div id="osd-bar-fill" class="osd-bar-fill"></div>
+            </div>
+            <div id="osd-bar-nib" class="osd-bar-nib"><div class="osd-bar-nib-dot"></div></div>
+          </div>
+          <div id="osd-times" class="osd-times">
+            <div id="osd-times-left" class="osd-times-left"></div>
+            <div id="osd-times-right" class="osd-times-right"></div>
+          </div>
+        </div>
+
+        <div id="osd-drawer" class="osd-picker is-hidden"></div>
+        <div id="osd-actions" class="osd-actions"></div>
+        <div id="osd-seek-hint" class="osd-seek-hint is-hidden">Left / Right to seek</div>
+      </div>
+
+      <div id="player-toast" class="toast is-hidden"></div>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
