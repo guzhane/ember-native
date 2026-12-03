@@ -1,0 +1,83 @@
+# Example Ember configuration (~/.config/ember/config.toml, chmod 600).
+# Replace the placeholder credentials with your own values.
+
+[jellyfin]
+libraries = ["Movies", "Shows"]
+url = "http://192.168.1.10:8096"
+token = "YOUR_JELLYFIN_TOKEN"
+user_id = "YOUR_JELLYFIN_USER_ID"
+
+[xtream]
+base_url = "http://provider.example:8080"
+username = "YOUR_XTREAM_USERNAME"
+password = "YOUR_XTREAM_PASSWORD"
+lang_prefix = "EN"
+cam_categories = ["2043"]
+new_movie_category = "1160"
+new_show_category = "1154"
+image_mirror_hosts = []
+dead_image_hosts = []
+
+[mdblist]
+api_key = "YOUR_MDBLIST_API_KEY"
+
+[trakt]
+client_id = "YOUR_TRAKT_CLIENT_ID"
+token_path = "~/.config/ember/trakt_token.json"
+
+[live]
+favourites = [
+  # Turkish favourites
+  "TR| BEIN SPORTS 1",
+  "TR| BEIN SPORTS 2",
+  "TR| BEIN SPORTS 3 HD",
+  "TR| BEIN SPORTS 5 + FHD",
+  "TR| BEIN SPORTS HABER FHD",
+  "TR| TABII SPORT 1 ᴿᴬᵂ",
+  "TR| TABII SPORT 2 ᴿᴬᵂ",
+  "TR| TABII SPORT 3 ᴿᴬᵂ",
+  "TR| S-SPORT HD",
+  "TR| S-SPORT 2 HD",
+  "TR| TIVIBUSPOR 1 4K",
+  "TR| SPOR SMART 4K",
+  "TR| TRT 1 HD",
+  "TR| TRT SPOR HD",
+  "TR| A SPOR HD",
+  "TR| TV 8.5 4K",
+  # Curated US English & F1 channels: TV shows, sports events, F1, documentaries.
+  "US| HBO HD",
+  "US| AMC HD",
+  "US| TNT HD",
+  "US| COMEDY CENTRAL HD",
+  "US| ESPN ᴴᴰ ⁶⁰ᶠᵖˢ",
+  "US| ESPN 2 ᴴᴰ ⁶⁰ᶠᵖˢ",
+  "US| FOX SPORTS 1 HD",
+  "US| UFC HD",
+  "F1| F1 TV MAIN ENGLISH",
+  "F1| SKY SPORTS F1 FHD",
+  "US| DISCOVERY HD",
+  "US| NAT GEO HD",
+  "US| HISTORY HD",
+  "US| SMITHSONIAN CHANNEL HD",
+]
+picon_dir = "~/.local/share/ember/picons"
+groups = [
+  { category = "TR| TURKIYE", label = "Türkiye" },
+  { category = "TR| AVRUPA & YEREL", label = "Avrupa & Yerel" },
+  { category = "TR| HABER KANALLARI", label = "Haber" },
+  { category = "TR| MUZIK KANALLARI", label = "Müzik" },
+  { category = "TR| COCUK & DINI", label = "Çocuk & Dini" },
+  { category = "TR| BELGESEL KANALLARI", label = "Belgesel" },
+  { category = "TR| SINEMA KANALLARI", label = "Sinema" },
+  { category = "TR| REDBOX", label = "Redbox" },
+  { category = "TR| SPOR KANALLARI", label = "Spor" },
+  { category = "TR| MAC KANALLARI", label = "Maç" },
+  { category = "TR| TABII SPORT", label = "Tabii Sport" },
+  { category = "US| ENTERTAINMENT", label = "US Entertainment & Docs" },
+  { category = "US| MOVIES NETWORK", label = "US HBO & Movies" },
+  { category = "US| SPORTS NETWORK", label = "US Sports" },
+  { category = "US| MAX ESPN ᴴᴰ/ᴿᴬᵂ ⁶⁰ᶠᵖˢ", label = "US ESPN 60fps" },
+  { category = "US| NBA NETWORK VIP", label = "US NBA Live" },
+  { category = "US| APPLE TV F1 PPV", label = "US F1 Live" },
+  { category = "FORMULA 1 + MOTO GP", label = "Formula 1" },
+]
