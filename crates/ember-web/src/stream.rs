@@ -542,6 +542,51 @@ pub async fn live_seg(
     stream_reqwest_response(resp)
 }
 
+/// `GET /stream/sub/{token}` — proxies an external `.srt` subtitle as WebVTT.
+pub async fn external_subtitle(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Response {
+    let upstream = {
+        let subs = state.external_subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.get(&token)
+    };
+    let Some(url) = upstream else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let req = state
+        .api_http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(15));
+    let resp = match tokio::time::timeout(std::time::Duration::from_secs(15), req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            eprintln!(
+                "ember-web: external subtitle failed: {}",
+                state.scrub(&e.without_url().to_string())
+            );
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+    };
+    if !resp.status().is_success() {
+        return StatusCode::from_u16(resp.status().as_u16())
+            .unwrap_or(StatusCode::BAD_GATEWAY)
+            .into_response();
+    }
+    let text = match read_bounded_text(resp).await {
+        Ok(t) => t,
+        Err(st) => return st.into_response(),
+    };
+    let vtt = ember_data::clients::opensubtitles::srt_to_vtt(&text);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(vtt))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

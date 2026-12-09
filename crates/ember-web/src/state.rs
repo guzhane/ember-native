@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ember_data::clients::bazarr::Bazarr;
 use ember_data::clients::jellyfin::Jellyfin;
 use ember_data::clients::mdblist::Mdblist;
 use ember_data::clients::xtream::Xtream;
@@ -83,6 +84,7 @@ pub struct AppState {
     pub store: Mutex<Store>,
     pub cfg: Config,
     pub jellyfin: Option<Jellyfin>,
+    pub bazarr: Option<Bazarr>,
     pub xtream: Option<Xtream>,
     pub mdblist: Option<Mdblist>,
     /// Short-timeout HTTP client for API / art downloads.
@@ -91,6 +93,8 @@ pub struct AppState {
     pub stream_http: reqwest::Client,
     pub art: Mutex<ArtRegistry>,
     pub live_segs: Mutex<LiveSegRegistry>,
+    pub external_subs: Mutex<LiveSegRegistry>,
+    pub opensubtitles_base: Option<String>,
     pub sync_art_dir: PathBuf,
     pub ui_art_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
@@ -115,6 +119,11 @@ impl AppState {
         opts: StateOptions,
     ) -> Arc<Self> {
         let api_http = ember_data::clients::http_client();
+        let bazarr = if opts.sample {
+            None
+        } else {
+            Bazarr::new(api_http.clone(), &cfg.bazarr)
+        };
         let stream_http = reqwest::Client::builder()
             .user_agent(concat!("ember-web/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
@@ -128,12 +137,15 @@ impl AppState {
             store: Mutex::new(store),
             cfg,
             jellyfin,
+            bazarr,
             xtream,
             mdblist,
             api_http,
             stream_http,
             art: Mutex::new(ArtRegistry::default()),
             live_segs: Mutex::new(LiveSegRegistry::default()),
+            external_subs: Mutex::new(LiveSegRegistry::default()),
+            opensubtitles_base: None,
             sync_art_dir,
             ui_art_dir,
             web_dir: opts.web_dir,

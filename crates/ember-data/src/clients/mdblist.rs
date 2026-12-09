@@ -152,6 +152,18 @@ impl Mdblist {
         }
     }
 
+    /// Resolves an IMDb ID (`tt...`) from a TMDb ID via MDBList.
+    pub async fn resolve_imdb(&self, kind: Kind, tmdb: &str) -> Result<Option<String>> {
+        let Some(v) = self.fetch(kind, "tmdb", tmdb).await? else {
+            return Ok(None);
+        };
+        Ok(v.get("ids")
+            .and_then(|i| i.get("imdb"))
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("tt"))
+            .map(str::to_string))
+    }
+
     async fn get(&self, kind: Kind, src: &str, id: &str) -> Result<Fetched> {
         let k = if kind == Kind::Movie { "movie" } else { "show" };
         let resp = self

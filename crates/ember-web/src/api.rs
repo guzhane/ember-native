@@ -7,8 +7,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ember_data::clients::jellyfin::PlaybackReport;
+use ember_data::clients::bazarr::find_subtitles_via_bazarr;
+use ember_data::clients::jellyfin::{JellyfinSubtitleStream, PlaybackReport};
 use ember_data::clients::mdblist::LookupIds;
+use ember_data::clients::opensubtitles::OpenSubtitles;
 use ember_data::clients::xtream::parse_series_info;
 use ember_data::model as dm;
 use serde::Deserialize;
@@ -1007,6 +1009,7 @@ pub async fn play(
                 id: sid.to_string(),
             },
             subtitles: Vec::new(),
+            can_find_subtitles: false,
         })
         .into_response();
     }
@@ -1063,6 +1066,8 @@ pub async fn play(
         ),
     };
 
+    let can_find_subtitles = matches!(target.item.kind, dm::Kind::Movie | dm::Kind::Episode);
+
     Json(PlayDto {
         url,
         fallback_url,
@@ -1074,6 +1079,240 @@ pub async fn play(
         play_session_id,
         item: ItemRefDto::from(&target.item),
         subtitles,
+        can_find_subtitles,
+    })
+    .into_response()
+}
+
+// ------------------------------------------------------------------ /api/subtitles/find/{source}/{kind}/{id}
+
+pub async fn find_subtitles(
+    State(state): State<Arc<AppState>>,
+    Path((kind_str, id)): Path<(String, String)>,
+) -> Response {
+    find_subtitles_inner(state, "jf", &kind_str, &id).await
+}
+
+pub async fn find_subtitles_with_source(
+    State(state): State<Arc<AppState>>,
+    Path((source_str, kind_str, id)): Path<(String, String, String)>,
+) -> Response {
+    find_subtitles_inner(state, &source_str, &kind_str, &id).await
+}
+
+async fn find_subtitles_inner(
+    state: Arc<AppState>,
+    source_str: &str,
+    kind_str: &str,
+    id: &str,
+) -> Response {
+    let source = match source_str {
+        "jf" => dm::Source::Jellyfin,
+        "trex" => dm::Source::Trex,
+        _ => return json_err(StatusCode::BAD_REQUEST, "invalid source"),
+    };
+    let kind = match kind_str {
+        "movie" => dm::Kind::Movie,
+        "episode" => dm::Kind::Episode,
+        _ => return json_err(StatusCode::BAD_REQUEST, "invalid kind"),
+    };
+
+    if state.sample {
+        return Json(FindSubtitlesResp {
+            status: "unavailable".into(),
+            message: "Subtitle search is unavailable in sample mode".into(),
+            added: Vec::new(),
+            subtitles: Vec::new(),
+        })
+        .into_response();
+    }
+
+    let item_ref = dm::ItemRef::new(source, kind, id);
+    let (bazarr_target, subtitle_lookup) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let bt = if source == dm::Source::Jellyfin {
+            match store.bazarr_target(&item_ref) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ember-web: bazarr_target: {e}");
+                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, "store read failed");
+                }
+            }
+        } else {
+            None
+        };
+        let sl = match store.subtitle_lookup(&item_ref) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ember-web: subtitle_lookup: {e}");
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, "store read failed");
+            }
+        };
+        (bt, sl)
+    };
+    if bazarr_target.is_none() && subtitle_lookup.is_none() {
+        return json_err(StatusCode::NOT_FOUND, "item not found");
+    }
+
+    // Step A: Jellyfin + Bazarr.
+    let mut bazarr_err: Option<String> = None;
+    if source == dm::Source::Jellyfin {
+        if let (Some(bazarr), Some(jf), Some(bt)) = (
+            state.bazarr.as_ref(),
+            state.jellyfin.as_ref(),
+            bazarr_target.as_ref(),
+        ) {
+            let map_sub = |s: JellyfinSubtitleStream| SubtitleDto {
+                index: s.index,
+                lang: s.lang,
+                title: s.title,
+                url: format!("/stream/jf/{id}/sub/{}", s.index),
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                find_subtitles_via_bazarr(bazarr, jf, id, bt),
+            )
+            .await
+            {
+                Ok(Ok(outcome)) => {
+                    if !outcome.added.is_empty() {
+                        let added: Vec<SubtitleDto> =
+                            outcome.added.into_iter().map(&map_sub).collect();
+                        let subtitles: Vec<SubtitleDto> =
+                            outcome.all.into_iter().map(&map_sub).collect();
+                        let message = if added.len() == 1 {
+                            format!("Added {} subtitle", added[0].title)
+                        } else {
+                            format!("Added {} subtitles", added.len())
+                        };
+                        return Json(FindSubtitlesResp {
+                            status: "found".into(),
+                            message,
+                            added,
+                            subtitles,
+                        })
+                        .into_response();
+                    }
+                }
+                Ok(Err(e)) => {
+                    bazarr_err = Some(state.cfg.scrub(&e.to_string()));
+                }
+                Err(_) => {
+                    bazarr_err = Some("Subtitle search timed out".into());
+                }
+            }
+        }
+    }
+
+    // Step B: Trex, or Jellyfin fallback via OpenSubtitles.
+    let mut resolved_imdb = false;
+    if let Some(lookup) = subtitle_lookup {
+        let imdb_id = match lookup.imdb {
+            Some(id) => Some(id),
+            None => match (state.mdblist.as_ref(), lookup.tmdb.as_deref()) {
+                (Some(mdb), Some(tmdb)) => {
+                    mdb.resolve_imdb(lookup.kind, tmdb).await.ok().flatten()
+                }
+                _ => None,
+            },
+        };
+        if let Some(imdb_id) = imdb_id {
+            resolved_imdb = true;
+            let os = state
+                .opensubtitles_base
+                .as_deref()
+                .map(|b| OpenSubtitles::with_base(state.api_http.clone(), b))
+                .unwrap_or_else(|| OpenSubtitles::new(state.api_http.clone()));
+            let langs = &state.cfg.bazarr.languages;
+            let search_fut = async {
+                match lookup.kind {
+                    dm::Kind::Movie => os.search_movie(&imdb_id, langs).await,
+                    dm::Kind::Episode => {
+                        let season = lookup.season.unwrap_or(1);
+                        let episode = lookup.episode.unwrap_or(1);
+                        os.search_episode(&imdb_id, season, episode, langs).await
+                    }
+                    dm::Kind::Show => Ok(Vec::new()),
+                }
+            };
+            if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(15), search_fut).await
+            {
+                if !found.is_empty() {
+                    let added: Vec<SubtitleDto> = {
+                        let mut reg = state
+                            .external_subs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        found
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, sub)| {
+                                let token = reg.register(sub.url);
+                                SubtitleDto {
+                                    index: -(i as i64 + 1),
+                                    lang: sub.lang,
+                                    title: sub.title,
+                                    url: format!("/stream/sub/{token}"),
+                                }
+                            })
+                            .collect()
+                    };
+                    let message = if added.len() == 1 {
+                        format!("Added {} subtitle", added[0].title)
+                    } else {
+                        format!("Added {} subtitles", added.len())
+                    };
+                    let mut subtitles = if source == dm::Source::Jellyfin {
+                        fetch_jf_subtitles(&state, id).await
+                    } else {
+                        Vec::new()
+                    };
+                    subtitles.extend(added.iter().cloned());
+                    return Json(FindSubtitlesResp {
+                        status: "found".into(),
+                        message,
+                        added,
+                        subtitles,
+                    })
+                    .into_response();
+                }
+            }
+        }
+    }
+
+    if source == dm::Source::Jellyfin
+        && (state.bazarr.is_none() || state.jellyfin.is_none())
+        && !resolved_imdb
+    {
+        return Json(FindSubtitlesResp {
+            status: "unavailable".into(),
+            message: "Bazarr is not configured".into(),
+            added: Vec::new(),
+            subtitles: Vec::new(),
+        })
+        .into_response();
+    }
+
+    if let Some(message) = bazarr_err {
+        return Json(FindSubtitlesResp {
+            status: "error".into(),
+            message,
+            added: Vec::new(),
+            subtitles: Vec::new(),
+        })
+        .into_response();
+    }
+
+    let message = if resolved_imdb {
+        "No subtitles found"
+    } else {
+        "No IMDb ID found for subtitles"
+    };
+    Json(FindSubtitlesResp {
+        status: "not_found".into(),
+        message: message.into(),
+        added: Vec::new(),
+        subtitles: Vec::new(),
     })
     .into_response()
 }

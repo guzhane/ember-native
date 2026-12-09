@@ -337,3 +337,85 @@ fn picker_ignores_position_updates() {
     assert!(!osd.update(|s| s.position += 5.0));
     assert!(osd.update(|s| s.audio[1].selected = true));
 }
+
+fn find_state() -> PlaybackState {
+    PlaybackState {
+        can_find_subtitles: true,
+        ..sample_state()
+    }
+}
+
+/// Subtitles picker open with `Off` focused: Right x3 onto Subtitles, then Ok.
+fn open_subtitles(osd: &mut Osd, t0: Instant) {
+    for _ in 0..3 {
+        osd.key(Key::Right, t0);
+    }
+    osd.key(Key::Ok, t0);
+    assert_eq!(osd.picker(), Some((PickerKind::Subtitles, 0)));
+}
+
+#[test]
+fn find_subtitles_absent_keeps_picker_unchanged() {
+    let (mut osd, t0) = shown();
+    assert_eq!(osd.picker_len(PickerKind::Subtitles), 1 + 4);
+    open_subtitles(&mut osd, t0);
+    // Four tracks: Down x4 reaches the last track, a fifth Down does nothing.
+    for _ in 0..4 {
+        osd.key(Key::Down, t0);
+    }
+    assert_eq!(osd.picker(), Some((PickerKind::Subtitles, 4)));
+    assert_eq!(osd.key(Key::Down, t0), Outcome::Consumed);
+    assert_eq!(
+        cmd(osd.key(Key::Ok, t0)),
+        Command::SetSubtitleTrack(Some(4))
+    );
+    assert!(!osd.state().finding_subtitles);
+}
+
+#[test]
+fn find_subtitles_action_row_emits_command() {
+    let t0 = Instant::now();
+    let mut osd = Osd::new(find_state(), t0);
+    osd.show(t0);
+    assert_eq!(osd.picker_len(PickerKind::Subtitles), 1 + 4 + 1);
+    open_subtitles(&mut osd, t0);
+    // The action row sits after the four tracks: index 5.
+    for _ in 0..5 {
+        osd.key(Key::Down, t0);
+    }
+    assert_eq!(osd.picker(), Some((PickerKind::Subtitles, 5)));
+    assert_eq!(cmd(osd.key(Key::Ok, t0)), Command::FindSubtitles);
+    assert!(osd.state().finding_subtitles);
+    assert_eq!(osd.picker(), None, "the picker closes");
+}
+
+#[test]
+fn find_subtitles_not_repeated_while_searching() {
+    let t0 = Instant::now();
+    let mut osd = Osd::new(
+        PlaybackState {
+            finding_subtitles: true,
+            ..find_state()
+        },
+        t0,
+    );
+    osd.show(t0);
+    open_subtitles(&mut osd, t0);
+    for _ in 0..5 {
+        osd.key(Key::Down, t0);
+    }
+    // Opening the picker shows the running search; Ok on it must not start another.
+    assert_eq!(osd.key(Key::Ok, t0), Outcome::Changed);
+    assert_eq!(osd.picker(), None);
+    assert!(osd.state().finding_subtitles);
+}
+
+#[test]
+fn subtitle_notice_redraws_while_hidden() {
+    let t0 = Instant::now();
+    let mut osd = Osd::new(sample_state(), t0);
+    assert!(!osd.visible());
+    assert!(osd.update(|s| s.subtitle_notice = "Added English subtitle".into()));
+    assert!(osd.update(|s| s.subtitle_notice.clear()));
+    assert!(!osd.update(|s| s.position += 1.0));
+}

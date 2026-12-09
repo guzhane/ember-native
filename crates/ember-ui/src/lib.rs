@@ -109,6 +109,8 @@ pub enum Command {
     SetAudioTrack(i64),
     /// `None` turns subtitles off.
     SetSubtitleTrack(Option<i64>),
+    /// Subtitles picker → "Find subtitles": ask Bazarr for subtitles of the playing item.
+    FindSubtitles,
     ZapChannel(ItemRef),
 }
 

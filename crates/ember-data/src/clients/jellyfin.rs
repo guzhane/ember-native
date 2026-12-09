@@ -56,6 +56,16 @@ pub struct JellyfinView {
     pub collection_type: String,
 }
 
+/// One text subtitle stream on a Jellyfin media item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JellyfinSubtitleStream {
+    pub index: i64,
+    pub lang: String,
+    pub title: String,
+    pub codec: String,
+    pub is_external: bool,
+}
+
 /// A playback report for `/Sessions/Playing*`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackReport {
@@ -207,6 +217,76 @@ impl Jellyfin {
     /// Direct-play URL (no credentials in it; send [`Jellyfin::auth_header`] with it).
     pub fn stream_url(&self, item_id: &str) -> String {
         format!("{}/Videos/{item_id}/stream?static=true", self.base)
+    }
+
+    /// Subtitle stream URL (no credentials in it; send [`Jellyfin::auth_header`] with it).
+    pub fn subtitle_url(&self, item_id: &str, index: i64, format: &str) -> String {
+        format!(
+            "{}/Videos/{item_id}/{item_id}/Subtitles/{index}/0/Stream.{format}",
+            self.base
+        )
+    }
+
+    /// Triggers a metadata refresh on `item_id` so newly downloaded external subtitles are indexed.
+    pub async fn refresh_item(&self, item_id: &str) -> Result<()> {
+        send_ok(
+            SERVICE,
+            self.post(&format!("/Items/{item_id}/Refresh")).query(&[
+                ("MetadataRefreshMode", "Default"),
+                ("ImageRefreshMode", "Default"),
+                ("ReplaceAllMetadata", "false"),
+                ("ReplaceAllImages", "false"),
+            ]),
+        )
+        .await
+    }
+
+    /// Text subtitle streams from `GET /Items/{item_id}/PlaybackInfo`.
+    pub async fn text_subtitles(&self, item_id: &str) -> Result<Vec<JellyfinSubtitleStream>> {
+        let v: Value = send_json(
+            SERVICE,
+            self.get(&format!("/Items/{item_id}/PlaybackInfo")),
+        )
+        .await?;
+        let streams = v
+            .get("MediaSources")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|src| src.get("MediaStreams"))
+            .and_then(Value::as_array);
+        let Some(streams) = streams else {
+            return Ok(Vec::new());
+        };
+        Ok(streams
+            .iter()
+            .filter(|st| {
+                st.get("Type").and_then(Value::as_str) == Some("Subtitle")
+                    && st
+                        .get("IsTextSubtitleStream")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .filter_map(|st| {
+                let index = st.get("Index").and_then(Value::as_i64)?;
+                let lang = s(st, "Language");
+                let title = st
+                    .get("DisplayTitle")
+                    .or_else(|| st.get("Title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(if lang.is_empty() { "Subtitle" } else { &lang })
+                    .to_string();
+                Some(JellyfinSubtitleStream {
+                    index,
+                    lang,
+                    title,
+                    codec: s(st, "Codec"),
+                    is_external: st
+                        .get("IsExternal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect())
     }
 
     /// Image URL (`Primary`, `Backdrop`, `Logo`, `Thumb`), sized server-side.

@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ember_core::Key;
+use ember_data::clients::bazarr::{find_subtitles_via_bazarr, Bazarr, SubtitleFindOutcome};
 use ember_data::clients::jellyfin::{Jellyfin, PlaybackReport};
+use ember_data::clients::mdblist::Mdblist;
+use ember_data::clients::opensubtitles::OpenSubtitles;
 use ember_data::clients::xtream::{StreamKind, Xtream};
 use ember_data::config::Config;
 use ember_data::store::Store;
@@ -50,7 +53,17 @@ pub enum Msg {
     Shot(PathBuf),
     Quit,
     Data(Change),
+    /// A background Bazarr search finished: the URLs of the new subtitle tracks (Jellyfin
+    /// `Stream.srt`) and the one-line result for the OSD.
+    SubtitlesFound {
+        item: ItemRef,
+        added_urls: Vec<String>,
+        notice: String,
+    },
 }
+
+/// How long the OSD keeps a subtitle search result before it clears.
+const SUBTITLE_NOTICE: Duration = Duration::from_secs(5);
 
 /// Sender side of the loop's inbox; cheap to clone into threads.
 #[derive(Clone)]
@@ -172,6 +185,9 @@ struct Data {
     sync: Option<SyncHandle>,
     jf: Option<Jellyfin>,
     xt: Option<Xtream>,
+    bazarr: Option<Bazarr>,
+    /// Resolves a TMDb ID to IMDb for OpenSubtitles searches (`None` without a key).
+    mdb: Option<Mdblist>,
 }
 
 const ART_SETTLE: Duration = Duration::from_millis(400);
@@ -240,6 +256,8 @@ pub struct Shell {
     /// The Trex search index needs (re)building: at start and after a catalogue sync. Done
     /// in [`Shell::idle`], so no keystroke pays it (~200-330 ms on the Pi).
     search_stale: bool,
+    /// When the OSD's subtitle notice (a Bazarr result) clears.
+    subtitle_notice_until: Option<Instant>,
 }
 
 fn minute_now() -> u64 {
@@ -247,6 +265,26 @@ fn minute_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() / 60)
         .unwrap_or(0)
+}
+
+/// The OSD line for a finished Bazarr search.
+fn subtitle_notice(o: &SubtitleFindOutcome) -> String {
+    match o.added.as_slice() {
+        _ if !o.matched => "Not found in Bazarr".into(),
+        [] => "No new subtitles found".into(),
+        [s] => {
+            let name = [&s.title, &s.lang]
+                .into_iter()
+                .find(|n| !n.is_empty())
+                .map_or("", String::as_str);
+            if name.is_empty() {
+                "Added subtitle".into()
+            } else {
+                format!("Added {name} subtitle")
+            }
+        }
+        many => format!("Added {} subtitles", many.len()),
+    }
 }
 
 fn is_arrow(k: Key) -> bool {
@@ -361,6 +399,7 @@ impl Shell {
             standbys: 0,
             latency: Vec::new(),
             search_stale: true,
+            subtitle_notice_until: None,
             loading: opts
                 .loading
                 .then(|| crate::boot::Loading::new(opts.loading_hold)),
@@ -489,6 +528,14 @@ impl Shell {
                 }
                 Msg::Quit => self.exit = Some(Exit::Quit),
                 Msg::Data(c) => p.dirty |= self.on_change(c, now),
+                Msg::SubtitlesFound {
+                    item,
+                    added_urls,
+                    notice,
+                } => {
+                    self.subtitles_found(item, added_urls, notice, now);
+                    p.dirty = true;
+                }
             }
         }
         if self.art.poll() && self.art_dirty.is_none() {
@@ -1099,7 +1146,201 @@ impl Shell {
             Command::SetSubtitleTrack(id) => self.with_player(|p| p.set_sid(id)),
             Command::Stop => self.stop_playback(now),
             Command::ZapChannel(item) => self.zap(item, now),
+            Command::FindSubtitles => self.find_subtitles(now),
         }
+    }
+
+    /// The OSD's "Find subtitles". A Jellyfin item asks Bazarr first; when Bazarr adds nothing
+    /// (or cannot be asked), OpenSubtitles is searched by IMDb ID (Trex items always use it).
+    /// The search runs on a background thread; the result comes back as `Msg::SubtitlesFound`.
+    /// Playback is never touched here.
+    fn find_subtitles(&mut self, now: Instant) {
+        let Some(ui_item) = self.session.as_ref().and_then(|s| match &s.what {
+            What::Vod(item) => Some(item.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(data_ref) = map::data_ref(&ui_item) else {
+            return;
+        };
+        let Some(inbox) = self.inbox.clone() else {
+            return;
+        };
+        let Some(d) = self.data.as_ref() else {
+            return;
+        };
+        let bazarr_target = if data_ref.source == ember_data::model::Source::Jellyfin {
+            d.store.bazarr_target(&data_ref).ok().flatten()
+        } else {
+            None
+        };
+        let sub_lookup = match d.store.subtitle_lookup(&data_ref) {
+            Ok(lookup) => lookup,
+            Err(e) => {
+                eprintln!("ember: subtitles: {}", d.cfg.scrub(&e.to_string()));
+                None
+            }
+        };
+        let (bazarr, jf, mdb) = (d.bazarr.clone(), d.jf.clone(), d.mdb.clone());
+        let cfg = d.cfg.clone();
+        let languages = cfg.bazarr.languages.clone();
+
+        if bazarr_target.is_none() && sub_lookup.is_none() {
+            self.subtitle_notice_now("Item not found in library".into(), now);
+            return;
+        }
+        // Bazarr needs all three pieces; without them only OpenSubtitles can search.
+        let via_bazarr = bazarr.is_some() && jf.is_some() && bazarr_target.is_some();
+        if !via_bazarr && sub_lookup.is_none() {
+            self.subtitle_notice_now("Subtitle search is not configured".into(), now);
+            return;
+        }
+
+        if let Some(o) = self.osd_mut() {
+            o.update(|st| {
+                st.finding_subtitles = true;
+                st.subtitle_notice = "Searching for subtitles…".into();
+            });
+        }
+        self.subtitle_notice_until = None;
+
+        let worker_inbox = inbox.clone();
+        let item = ui_item.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ember-bazarr".into())
+            .spawn(move || {
+                let (added_urls, notice) = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(async {
+                        // Step A: Bazarr, for a Jellyfin item it has a target for.
+                        let mut bazarr_notice: Option<String> = None;
+                        if let (Some(b), Some(j), Some(bt)) = (&bazarr, &jf, &bazarr_target) {
+                            match find_subtitles_via_bazarr(b, j, &data_ref.id, bt).await {
+                                Ok(outcome) if !outcome.added.is_empty() => {
+                                    let urls = outcome
+                                        .added
+                                        .iter()
+                                        .map(|s| j.subtitle_url(&data_ref.id, s.index, "srt"))
+                                        .collect();
+                                    return (urls, subtitle_notice(&outcome));
+                                }
+                                Ok(outcome) => bazarr_notice = Some(subtitle_notice(&outcome)),
+                                Err(e) => {
+                                    bazarr_notice = Some(format!(
+                                        "Subtitle search failed: {}",
+                                        cfg.scrub(&e.to_string())
+                                    ));
+                                }
+                            }
+                        }
+
+                        // Step B: OpenSubtitles by IMDb ID.
+                        let Some(lookup) = sub_lookup else {
+                            return (
+                                Vec::new(),
+                                bazarr_notice.unwrap_or_else(|| "No subtitles found".into()),
+                            );
+                        };
+                        let imdb_id = match lookup.imdb.clone() {
+                            Some(id) => Some(id),
+                            None => match (&mdb, &lookup.tmdb) {
+                                (Some(m), Some(tmdb)) => {
+                                    m.resolve_imdb(lookup.kind, tmdb).await.ok().flatten()
+                                }
+                                _ => None,
+                            },
+                        };
+                        let Some(imdb_id) = imdb_id else {
+                            return (
+                                Vec::new(),
+                                bazarr_notice
+                                    .unwrap_or_else(|| "No IMDb ID found for subtitles".into()),
+                            );
+                        };
+                        let os = OpenSubtitles::new(ember_data::clients::http_client());
+                        let found = match (lookup.kind, lookup.season, lookup.episode) {
+                            (ember_data::model::Kind::Episode, Some(season), Some(episode)) => {
+                                os.search_episode(&imdb_id, season, episode, &languages)
+                                    .await
+                            }
+                            (ember_data::model::Kind::Episode, _, _) => {
+                                return (Vec::new(), "No episode info for subtitles".into());
+                            }
+                            _ => os.search_movie(&imdb_id, &languages).await,
+                        };
+                        match found {
+                            Ok(subs) => {
+                                let notice = match subs.as_slice() {
+                                    [] => "No subtitles found".into(),
+                                    [s] => format!("Added {} subtitle", s.title),
+                                    many => format!("Added {} subtitles", many.len()),
+                                };
+                                (subs.iter().map(|s| s.url.clone()).collect(), notice)
+                            }
+                            Err(e) => (
+                                Vec::new(),
+                                format!("Subtitle search failed: {}", cfg.scrub(&e.to_string())),
+                            ),
+                        }
+                    }),
+                    Err(e) => (Vec::new(), format!("Subtitle search failed: {e}")),
+                };
+                worker_inbox.send(Msg::SubtitlesFound {
+                    item,
+                    added_urls,
+                    notice,
+                });
+            });
+        if let Err(e) = spawned {
+            inbox.send(Msg::SubtitlesFound {
+                item: ui_item,
+                added_urls: Vec::new(),
+                notice: format!("Subtitle search failed: {e}"),
+            });
+        }
+    }
+
+    /// A Bazarr result arrived: show it for a few seconds and, if the same item is still
+    /// playing, add its subtitle tracks (the first one is selected).
+    fn subtitles_found(
+        &mut self,
+        item: ItemRef,
+        added_urls: Vec<String>,
+        notice: String,
+        now: Instant,
+    ) {
+        let playing = matches!(
+            self.session.as_ref().map(|s| &s.what),
+            Some(What::Vod(cur)) if *cur == item
+        );
+        if !playing {
+            // Stopped, or another item is playing now: its OSD is not this search's.
+            return;
+        }
+        self.subtitle_notice_now(notice, now);
+        // `sub-add … select` makes each added track the selected one, so add them in
+        // reverse: the first URL is added last and ends up selected.
+        if let Some(s) = self.session.as_mut() {
+            for url in added_urls.iter().rev() {
+                if let Err(e) = s.player().add_external_sub(url) {
+                    eprintln!("ember: subtitles: {}", scrub(e.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Show a subtitle notice in the OSD and clear it after `SUBTITLE_NOTICE`.
+    fn subtitle_notice_now(&mut self, notice: String, now: Instant) {
+        if let Some(o) = self.osd_mut() {
+            o.update(|st| {
+                st.finding_subtitles = false;
+                st.subtitle_notice = notice;
+            });
+        }
+        self.subtitle_notice_until = Some(now + SUBTITLE_NOTICE);
     }
 
     fn pop_settings(&mut self) {
@@ -1228,6 +1469,10 @@ impl Shell {
                 };
                 let details = d.store.details(&target.item).ok().flatten();
                 state.title = target.title.clone();
+                state.can_find_subtitles = matches!(
+                    target.item.kind,
+                    ember_data::model::Kind::Movie | ember_data::model::Kind::Episode
+                );
                 if let Some(det) = &details {
                     if target.item.kind == ember_data::model::Kind::Episode {
                         state.subtitle = det.meta.clone();
@@ -1272,6 +1517,7 @@ impl Shell {
         if self.opts.shot {
             return;
         }
+        self.subtitle_notice_until = None;
         let (Some(gl), Some(waker)) = (self.gl.clone(), self.inbox.as_ref().map(|i| i.waker()))
         else {
             eprintln!("ember: no GL context for video");
@@ -1370,6 +1616,7 @@ impl Shell {
     /// Stop: write Trex history, report to Jellyfin (unless `--no-report`), refresh Continue
     /// Watching, release the audio device and drop back to the screen playback started from.
     fn stop_playback(&mut self, now: Instant) {
+        self.subtitle_notice_until = None;
         let Some(s) = self.session.as_ref() else {
             self.stack.retain(|l| !matches!(l, Layer::Osd(_)));
             return;
@@ -1753,6 +2000,13 @@ impl Shell {
             return false;
         }
         let mut changed = false;
+        if self.subtitle_notice_until.is_some_and(|t| now >= t) {
+            self.subtitle_notice_until = None;
+            if let Some(o) = self.osd_mut() {
+                o.update(|st| st.subtitle_notice.clear());
+            }
+            changed = true;
+        }
         if self.home_visible() {
             changed |= self.home.tick(now);
         } else {
@@ -1878,6 +2132,9 @@ impl Shell {
             d = d.min(t);
         }
         if let Some((t, _)) = self.start_check {
+            d = d.min(t);
+        }
+        if let Some(t) = self.subtitle_notice_until {
             d = d.min(t);
         }
         d.max(now)
@@ -2110,6 +2367,8 @@ fn open_data() -> Option<Data> {
     };
     let http = ember_data::clients::http_client();
     let jf = Jellyfin::new(http.clone(), &cfg.jellyfin);
+    let bazarr = Bazarr::new(http.clone(), &cfg.bazarr);
+    let mdb = Mdblist::new(http.clone(), &cfg.mdblist.api_key);
     let xt = Xtream::new(http, &cfg.xtream);
     if !cfg.trakt_enabled() {
         eprintln!("ember: Trakt not configured");
@@ -2120,6 +2379,8 @@ fn open_data() -> Option<Data> {
         sync: None,
         jf,
         xt,
+        bazarr,
+        mdb,
     })
 }
 

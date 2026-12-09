@@ -221,6 +221,7 @@
       drawerIdx: 0,
       drawerTop: 0,
       selectedSubIdx: -1,
+      findingSubtitles: false,
       errorState: false,
       errorBtnIdx: 0
     }
@@ -2083,6 +2084,7 @@
     p.seekLastAt = 0;
     if (p.seekTimer) { clearTimeout(p.seekTimer); p.seekTimer = null; }
     p.selectedSubIdx = -1;
+    p.findingSubtitles = false;
     p.errorState = false;
     p.errorBtnIdx = 0;
     state.layer = 'player';
@@ -2171,6 +2173,7 @@
     p.active = false;
     p.play = null;
     p.drawer = null;
+    p.findingSubtitles = false;
     p.osdVisible = false;
     p.errorState = false;
     state.dirtyHome = true;
@@ -2481,6 +2484,9 @@
           items.push({ value: ti, label: sLbl, active: isAct });
         }
       }
+      if (p.play && p.play.can_find_subtitles) {
+        items.push({ value: 'find', action: 'find', label: p.findingSubtitles ? 'Searching subtitles…' : 'Find subtitles', active: false });
+      }
     } else if (kind === 'channels') {
       for (var ci = 0; ci < p.liveChannels.length; ci++) {
         var ch = p.liveChannels[ci];
@@ -2536,7 +2542,7 @@
     } else {
       for (var k = 0; k < items.length; k++) {
         var row = items[k];
-        html += '<div class="osd-picker-row' + (row.active ? ' is-selected' : '') + '" data-osd-didx="' + k + '">';
+        html += '<div class="osd-picker-row' + (row.active ? ' is-selected' : '') + (row.action ? ' is-action' : '') + '" data-osd-didx="' + k + '">';
         html += '<span class="osd-picker-row-label">' + escapeHtml(row.label) + '</span>';
         if (row.active) html += svgCheckHtml();
         html += '</div>';
@@ -2577,6 +2583,10 @@
       showToast('Audio: ' + it.label, true);
       closeOsdDrawer();
     } else if (p.drawer === 'subtitles') {
+      if (it.action === 'find') {
+        findSubtitlesViaBazarr();
+        return;
+      }
       p.selectedSubIdx = it.value;
       var tt = elVideo.textTracks;
       if (tt) {
@@ -2592,6 +2602,95 @@
       closeOsdDrawer();
       if (ch) zapToLiveChannel(chIdx);
     }
+  }
+
+  function findSubtitlesViaBazarr() {
+    var p = state.player;
+    if (!p.play || !p.play.item || !p.play.can_find_subtitles) {
+      closeOsdDrawer();
+      return;
+    }
+    if (p.findingSubtitles) {
+      showToast('Already searching for subtitles…', true);
+      closeOsdDrawer();
+      return;
+    }
+
+    p.findingSubtitles = true;
+    closeOsdDrawer();
+    showToast('Searching for subtitles…', true);
+
+    var sessionId = p.play.play_session_id;
+    var source = p.play.item.source || 'jf';
+    var kind = p.play.item.kind;
+    var id = p.play.item.id;
+    var path = '/api/subtitles/find/' + encodeURIComponent(source) + '/' + encodeURIComponent(kind) + '/' + encodeURIComponent(id);
+
+    /* Bazarr search + Jellyfin refresh can take several seconds */
+    apiRequest('POST', path, null, 35000, function (err, resp) {
+      var cur = state.player;
+      /* Ignore results if the user stopped or switched to another video */
+      if (!cur.play || cur.play.play_session_id !== sessionId) return;
+      cur.findingSubtitles = false;
+
+      if (err) {
+        showToast('Subtitle search failed', true);
+        return;
+      }
+
+      var added = (resp && resp.added) ? resp.added : [];
+      if (added.length === 0) {
+        showToast((resp && resp.message) ? resp.message : 'No subtitles found', true);
+        return;
+      }
+
+      if (!cur.play.subtitles) cur.play.subtitles = [];
+      var subs = cur.play.subtitles;
+
+      /* Existing <track> sources, so we never append the same subtitle twice */
+      var existingSrc = {};
+      var trs = elVideo.querySelectorAll('track');
+      for (var ei = 0; ei < trs.length; ei++) {
+        existingSrc[trs[ei].getAttribute('src') || ''] = true;
+      }
+
+      var newTrackIdx = -1;
+      for (var a = 0; a < added.length; a++) {
+        var sub = added[a];
+        var dup = false;
+        for (var s = 0; s < subs.length; s++) {
+          if ((sub.index !== undefined && subs[s].index === sub.index) || (sub.url && subs[s].url === sub.url)) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) subs.push(sub);
+
+        var src = resolveUrl(sub.url);
+        if (existingSrc[src]) continue;
+        existingSrc[src] = true;
+
+        if (newTrackIdx === -1) {
+          newTrackIdx = elVideo.textTracks ? elVideo.textTracks.length : 0;
+        }
+        var tr = document.createElement('track');
+        tr.kind = 'subtitles';
+        tr.label = sub.label || sub.title || sub.lang || sub.language || ('Subtitle ' + (a + 1));
+        tr.srclang = sub.lang || sub.language || 'en';
+        tr.src = src;
+        elVideo.appendChild(tr);
+      }
+
+      if (newTrackIdx !== -1 && elVideo.textTracks) {
+        p.selectedSubIdx = newTrackIdx;
+        for (var ti = 0; ti < elVideo.textTracks.length; ti++) {
+          elVideo.textTracks[ti].mode = (ti === newTrackIdx) ? 'showing' : 'disabled';
+        }
+      }
+
+      buildOsdActions();
+      showToast(resp.message || 'Subtitles added', true);
+    });
   }
 
   function liveChanId(ch) {

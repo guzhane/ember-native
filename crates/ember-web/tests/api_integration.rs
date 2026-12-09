@@ -6,11 +6,11 @@ use axum::body::Body;
 use axum::extract::Path as AxumPath;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use ember_data::clients::jellyfin::Jellyfin;
 use ember_data::clients::xtream::Xtream;
-use ember_data::config::{Config, JellyfinConfig, XtreamConfig};
+use ember_data::config::{BazarrConfig, Config, JellyfinConfig, XtreamConfig};
 use ember_data::epg::EpgRow;
 use ember_data::model::ItemRef;
 use ember_data::store::write::{
@@ -1246,4 +1246,322 @@ async fn sample_mode_endpoints_and_remote_art_cache() {
     assert_eq!(img.status(), StatusCode::OK);
     assert_eq!(img.headers().get("content-type").unwrap(), "image/jpeg");
     assert!(img.bytes().await.unwrap().starts_with(b"\xFF\xD8\xFF"));
+}
+
+#[tokio::test]
+async fn find_subtitles_invalid_kind_and_unconfigured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let img_path = tmp.path().join("p.jpg");
+    std::fs::write(&img_path, b"\xFF\xD8\xFFfake").unwrap();
+
+    let state = AppState::new(
+        populated_store(&img_path),
+        Config::default(),
+        None,
+        None,
+        None,
+        StateOptions::default(),
+    );
+    let base = spawn_app(state).await;
+    let client = reqwest::Client::new();
+
+    // Invalid kind -> 400 Bad Request
+    let bad = client
+        .post(format!("{base}/api/subtitles/find/show/123"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Bazarr not configured -> 200 with status == "unavailable"
+    let unavail = client
+        .post(format!("{base}/api/subtitles/find/movie/jfm0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavail.status(), StatusCode::OK);
+    let body: Value = unavail.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable");
+}
+
+#[tokio::test]
+async fn find_subtitles_end_to_end_movie() {
+    use std::sync::atomic::AtomicBool;
+
+    let downloaded = Arc::new(AtomicBool::new(false));
+    let dl_patch = downloaded.clone();
+    let dl_jf = downloaded.clone();
+
+    let mock_bazarr = Router::new()
+        .route(
+            "/api/movies",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                    Some("BAZARR_TEST_KEY")
+                );
+                axum::Json(json!({
+                    "data": [{
+                        "radarrId": 42,
+                        "tmdbId": 550,
+                        "imdbId": "tt0137523",
+                        "title": "Fight Club",
+                        "year": 1999,
+                        "missing_subtitles": [
+                            {"code2": "en", "forced": false, "hi": false}
+                        ]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/api/movies/subtitles",
+            patch(move |headers: HeaderMap| {
+                let dl = dl_patch.clone();
+                async move {
+                    assert_eq!(
+                        headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                        Some("BAZARR_TEST_KEY")
+                    );
+                    dl.store(true, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+    let bazarr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bazarr_addr = bazarr_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(bazarr_listener, mock_bazarr).await;
+    });
+
+    let mock_jf = Router::new()
+        .route(
+            "/Items/m1/Refresh",
+            post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/Items/m1/PlaybackInfo",
+            get(move || {
+                let dl = dl_jf.clone();
+                async move {
+                    let streams = if dl.load(Ordering::SeqCst) {
+                        json!([{
+                            "Index": 3,
+                            "Type": "Subtitle",
+                            "IsTextSubtitleStream": true,
+                            "Language": "eng",
+                            "DisplayTitle": "English",
+                            "Codec": "srt",
+                            "IsExternal": true
+                        }])
+                    } else {
+                        json!([])
+                    };
+                    axum::Json(json!({
+                        "MediaSources": [{
+                            "MediaStreams": streams
+                        }]
+                    }))
+                }
+            }),
+        );
+    let jf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jf_addr = jf_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(jf_listener, mock_jf).await;
+    });
+
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_jellyfin(
+            &[JellyfinItemRow {
+                id: "m1".into(),
+                kind: "movie".into(),
+                title: "Fight Club".into(),
+                sort_name: "Fight Club".into(),
+                year: Some(1999),
+                imdb: Some("tt0137523".into()),
+                tmdb: Some("550".into()),
+                runtime_secs: 8340,
+                date_added: now(),
+                ..Default::default()
+            }],
+            &[],
+        )
+        .unwrap();
+
+    let cfg = Config {
+        jellyfin: JellyfinConfig {
+            url: format!("http://{jf_addr}"),
+            token: "JF_TEST_TOKEN".into(),
+            user_id: "u1".into(),
+            libraries: Vec::new(),
+        },
+        bazarr: BazarrConfig {
+            url: format!("http://{bazarr_addr}"),
+            api_key: "BAZARR_TEST_KEY".into(),
+            languages: vec!["en".into()],
+        },
+        ..Default::default()
+    };
+    let http = ember_data::clients::http_client();
+    let jf = Jellyfin::new(http, &cfg.jellyfin);
+    let state = AppState::new(store, cfg, jf, None, None, StateOptions::default());
+    let base = spawn_app(state).await;
+    let client = reqwest::Client::new();
+
+    // GET /api/play/jf/movie/m1 should advertise can_find_subtitles = true
+    let play_resp: Value = client
+        .get(format!("{base}/api/play/jf/movie/m1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(play_resp["can_find_subtitles"], true);
+
+    // POST /api/subtitles/find/movie/m1 -> found with newly discovered SubtitleDto
+    let find_resp = client
+        .post(format!("{base}/api/subtitles/find/movie/m1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(find_resp.status(), StatusCode::OK);
+    let body: Value = find_resp.json().await.unwrap();
+    assert_eq!(body["status"], "found");
+    assert_eq!(body["message"], "Added English subtitle");
+    assert_eq!(body["added"].as_array().unwrap().len(), 1);
+    assert_eq!(body["added"][0]["index"], 3);
+    assert_eq!(body["added"][0]["lang"], "eng");
+    assert_eq!(body["added"][0]["title"], "English");
+    assert_eq!(body["added"][0]["url"], "/stream/jf/m1/sub/3");
+    assert_eq!(body["subtitles"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn trex_find_subtitles_and_srt_to_vtt_proxy() {
+    let os_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let os_addr = os_listener.local_addr().unwrap();
+    let srt_url = format!("http://{os_addr}/subs/matrix.srt");
+
+    let mock_os = Router::new()
+        .route(
+            "/subtitles/movie/tt0133093.json",
+            get(move || {
+                let srt_url = srt_url.clone();
+                async move {
+                    axum::Json(json!({
+                        "subtitles": [
+                            { "lang": "eng", "url": srt_url }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/subs/matrix.srt",
+            get(|| async { "1\r\n00:00:01,000 --> 00:00:03,500\r\nHello Neo\r\n" }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(os_listener, mock_os).await;
+    });
+
+    let mut store = Store::open_in_memory().unwrap();
+    let cat = TrexCatalogue {
+        categories: vec![],
+        movies: vec![TrexMovieRow {
+            stream_id: 101,
+            title: "The Matrix".into(),
+            norm: "the matrix".into(),
+            mkey: "matrix".into(),
+            year: Some(1999),
+            tmdb: Some("603".into()),
+            rating: None,
+            icon: String::new(),
+            added: 1,
+            ext: "mkv".into(),
+            name: "The Matrix".into(),
+            pref: 0,
+            categories: vec![],
+        }],
+        series: vec![],
+    };
+    store.replace_trex_catalogue(&cat).unwrap();
+    store
+        .put_trex_details(
+            "movie",
+            "101",
+            &json!({ "info": { "imdb_id": "tt0133093" } }),
+            None,
+        )
+        .unwrap();
+
+    let cfg = Config {
+        bazarr: BazarrConfig {
+            languages: vec!["en".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut state = AppState::new(
+        store,
+        cfg,
+        None,
+        None,
+        None,
+        StateOptions::default(),
+    );
+    Arc::get_mut(&mut state).unwrap().opensubtitles_base = Some(format!("http://{os_addr}"));
+    let base = spawn_app(state).await;
+    let client = reqwest::Client::new();
+
+    // GET /api/play/trex/movie/101 should advertise can_find_subtitles = true
+    let play_resp: Value = client
+        .get(format!("{base}/api/play/trex/movie/101"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(play_resp["can_find_subtitles"], true);
+
+    // POST /api/subtitles/find/trex/movie/101 -> found with /stream/sub/{token}
+    let find_resp = client
+        .post(format!("{base}/api/subtitles/find/trex/movie/101"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(find_resp.status(), StatusCode::OK);
+    let body: Value = find_resp.json().await.unwrap();
+    assert_eq!(body["status"], "found");
+    assert_eq!(body["message"], "Added English subtitle");
+    let sub_url = body["added"][0]["url"].as_str().unwrap();
+    assert!(sub_url.starts_with("/stream/sub/"), "unexpected url: {sub_url}");
+    assert_eq!(body["added"][0]["lang"], "en");
+    assert_eq!(body["added"][0]["title"], "English");
+    assert_eq!(body["added"][0]["index"], -1);
+
+    // GET /stream/sub/{token} -> 200 OK, text/vtt; charset=utf-8, valid WEBVTT with dot timestamps
+    let vtt_resp = client
+        .get(format!("{base}{sub_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vtt_resp.status(), StatusCode::OK);
+    assert_eq!(
+        vtt_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/vtt; charset=utf-8")
+    );
+    let vtt_body = vtt_resp.text().await.unwrap();
+    assert!(vtt_body.starts_with("WEBVTT\n\n"), "body: {vtt_body:?}");
+    assert!(
+        vtt_body.contains("00:00:01.000 --> 00:00:03.500"),
+        "body: {vtt_body:?}"
+    );
+    assert!(vtt_body.contains("Hello Neo"), "body: {vtt_body:?}");
 }

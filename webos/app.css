@@ -2806,6 +2806,14 @@ html, body {
   font-weight: 600;
 }
 
+.osd-picker-row.is-action {
+  color: #F5B83D;
+  color: var(--e-accent);
+  font-weight: 600;
+  margin-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
 .osd-picker-row.is-focused {
   background: #E4E4E7;
   background: var(--e-pill-on);

@@ -82,6 +82,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/live", get(api::live))
         .route("/api/live/group/{id}", get(api::live_group))
         .route("/api/play/{source}/{kind}/{id}", get(api::play))
+        .route("/api/subtitles/find/{kind}/{id}", post(api::find_subtitles))
+        .route(
+            "/api/subtitles/find/{source}/{kind}/{id}",
+            post(api::find_subtitles_with_source),
+        )
         .route("/api/art/{token}", get(api::art))
         .route("/api/progress", post(api::progress))
         .route("/api/watched", post(api::watched))
@@ -92,6 +97,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/stream/jf/{id}/hls", get(stream::jf_hls))
         .route("/stream/jf/{id}/hls-seg", get(stream::jf_hls_seg))
         .route("/stream/jf/{id}/sub/{index}", get(stream::jf_subtitle))
+        .route("/stream/sub/{token}", get(stream::external_subtitle))
         .route("/stream/trex/{kind}/{id}", get(stream::trex_stream))
         .route("/stream/live/{id_with_ext}", get(stream::live_stream))
         .route("/stream/live-seg/{token}", get(stream::live_seg))

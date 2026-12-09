@@ -1,6 +1,7 @@
 //! UI queries. Everything here is a local read: no network, bounded work, plain structs out.
 
 use super::{now, Result, Store, DETAILS_TTL};
+use crate::clients::bazarr::BazarrTarget;
 use crate::model::*;
 use crate::people;
 use crate::text::{fileinfo_probe, fmt_runtime, genres_str, meta_line, tmdb_size, wall_poster};
@@ -1556,6 +1557,216 @@ impl Store {
             .optional()?
             .is_some())
     }
+
+    /// Metadata needed to look up a Jellyfin movie or episode in Bazarr.
+    pub fn bazarr_target(&self, item: &ItemRef) -> Result<Option<BazarrTarget>> {
+        if item.source != Source::Jellyfin {
+            return Ok(None);
+        }
+        match item.kind {
+            Kind::Show => Ok(None),
+            Kind::Movie => Ok(self
+                .conn
+                .prepare_cached(
+                    "SELECT imdb, tmdb, title, year FROM jellyfin_items WHERE id=? AND kind='movie'",
+                )?
+                .query_row([&item.id], |r| {
+                    Ok(BazarrTarget::Movie {
+                        imdb: r.get(0)?,
+                        tmdb: r.get(1)?,
+                        title: r.get(2)?,
+                        year: r.get(3)?,
+                    })
+                })
+                .optional()?),
+            Kind::Episode => {
+                let Some((series_id, series_name, season, episode)) = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT series_id, series_name, season, episode FROM jellyfin_episodes WHERE id=?",
+                    )?
+                    .query_row([&item.id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i32>(2)?,
+                            r.get::<_, i32>(3)?,
+                        ))
+                    })
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+                let parent = self
+                    .conn
+                    .prepare_cached("SELECT tvdb, imdb, title FROM jellyfin_items WHERE id=?")?
+                    .query_row([&series_id], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .optional()?;
+                let (tvdb, imdb, title) = parent.unwrap_or((None, None, series_name));
+                Ok(Some(BazarrTarget::Episode {
+                    tvdb,
+                    imdb,
+                    title,
+                    season,
+                    episode,
+                }))
+            }
+        }
+    }
+
+    /// Metadata needed to look up subtitles on OpenSubtitles (and resolve IMDb via MDBList).
+    pub fn subtitle_lookup(&self, item: &ItemRef) -> Result<Option<SubtitleLookup>> {
+        if item.kind == Kind::Show {
+            return Ok(None);
+        }
+        match (item.source, item.kind) {
+            (Source::Jellyfin, Kind::Movie) => Ok(self
+                .conn
+                .prepare_cached("SELECT imdb, tmdb FROM jellyfin_items WHERE id=? AND kind='movie'")?
+                .query_row([&item.id], |r| {
+                    Ok(SubtitleLookup {
+                        imdb: r.get(0)?,
+                        tmdb: r.get(1)?,
+                        kind: Kind::Movie,
+                        season: None,
+                        episode: None,
+                    })
+                })
+                .optional()?),
+            (Source::Jellyfin, Kind::Episode) => {
+                let Some((series_id, season, episode)) = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT series_id, season, episode FROM jellyfin_episodes WHERE id=?",
+                    )?
+                    .query_row([&item.id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i32>(1)?,
+                            r.get::<_, i32>(2)?,
+                        ))
+                    })
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+                let (imdb, tmdb) = self
+                    .conn
+                    .prepare_cached("SELECT imdb, tmdb FROM jellyfin_items WHERE id=?")?
+                    .query_row([&series_id], |r| {
+                        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+                    })
+                    .optional()?
+                    .unwrap_or((None, None));
+                Ok(Some(SubtitleLookup {
+                    imdb,
+                    tmdb,
+                    kind: Kind::Episode,
+                    season: Some(season),
+                    episode: Some(episode),
+                }))
+            }
+            (Source::Trex, Kind::Movie) => {
+                let Some(m) = self.trex_movie(&item.id)? else {
+                    return Ok(None);
+                };
+                let info = self
+                    .trex_details("movie", &item.id)?
+                    .map(|(_, v)| v)
+                    .unwrap_or(Value::Null);
+                let tmdb = clean_id(m.tmdb)
+                    .or_else(|| clean_id(Some(str_of(&info, "tmdb_id"))));
+                let imdb = match imdb_from_details(&info) {
+                    Some(id) => Some(id),
+                    None => self.imdb_from_mdblist(Kind::Movie, tmdb.as_deref())?,
+                };
+                Ok(Some(SubtitleLookup {
+                    imdb,
+                    tmdb,
+                    kind: Kind::Movie,
+                    season: None,
+                    episode: None,
+                }))
+            }
+            (Source::Trex, Kind::Episode) => {
+                let Some(e) = self.trex_episode(&item.id)? else {
+                    return Ok(None);
+                };
+                let series_id = e.series_id.to_string();
+                let show = self.trex_show(&series_id)?;
+                let tmdb = show.and_then(|s| clean_id(s.tmdb));
+                let info = self
+                    .trex_details("show", &series_id)?
+                    .map(|(_, v)| v)
+                    .unwrap_or(Value::Null);
+                let imdb = match imdb_from_details(&info) {
+                    Some(id) => Some(id),
+                    None => self.imdb_from_mdblist(Kind::Show, tmdb.as_deref())?,
+                };
+                Ok(Some(SubtitleLookup {
+                    imdb,
+                    tmdb,
+                    kind: Kind::Episode,
+                    season: Some(e.season),
+                    episode: Some(e.episode),
+                }))
+            }
+            (_, Kind::Show) => Ok(None),
+        }
+    }
+
+    fn imdb_from_mdblist(&self, kind: Kind, tmdb: Option<&str>) -> Result<Option<String>> {
+        let Some(t) = tmdb.filter(|t| !t.is_empty() && *t != "0") else {
+            return Ok(None);
+        };
+        let k = if kind == Kind::Movie { "movie" } else { "show" };
+        let Some((_, status, data)) = self.mdblist_get(&format!("{k}:tmdb:{t}"))? else {
+            return Ok(None);
+        };
+        if status != 200 {
+            return Ok(None);
+        }
+        Ok(data
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<Value>(d).ok())
+            .and_then(|v| {
+                v.get("ids")
+                    .and_then(|i| i.get("imdb"))
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with("tt"))
+                    .map(str::to_string)
+            }))
+    }
+}
+
+/// Identifiers needed to search OpenSubtitles (or resolve IMDb via MDBList) for an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleLookup {
+    pub imdb: Option<String>,
+    pub tmdb: Option<String>,
+    pub kind: Kind,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+}
+
+fn clean_id(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.is_empty() && s != "0")
+}
+
+fn imdb_from_details(v: &Value) -> Option<String> {
+    Some(str_of(v, "imdb_id"))
+        .filter(|s| s.starts_with("tt"))
+        .or_else(|| {
+            v.get("info")
+                .map(|sub| str_of(sub, "imdb_id"))
+                .filter(|s| s.starts_with("tt"))
+        })
 }
 
 fn trakt_wants(d: &Details) -> (bool, bool) {

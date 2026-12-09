@@ -112,6 +112,16 @@ pub struct TraktConfig {
     pub api_url: String,
 }
 
+/// Bazarr subtitle search.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct BazarrConfig {
+    pub url: String,
+    pub api_key: String,
+    /// Optional ISO 639-1 fallback language codes used only if Bazarr reports no missing_subtitles.
+    pub languages: Vec<String>,
+}
+
 /// Live TV favourites.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -174,6 +184,7 @@ pub struct Config {
     pub xtream: XtreamConfig,
     pub mdblist: MdblistConfig,
     pub trakt: TraktConfig,
+    pub bazarr: BazarrConfig,
     pub live: LiveConfig,
     pub display: DisplayConfig,
     pub paths: PathsConfig,
@@ -338,6 +349,8 @@ impl Config {
         set(&mut self.trakt.client_id, "EMBER_TRAKT_CLIENT_ID");
         set(&mut self.trakt.client_secret, "EMBER_TRAKT_CLIENT_SECRET");
         set(&mut self.trakt.token_path, "EMBER_TRAKT_TOKEN_PATH");
+        set(&mut self.bazarr.url, "EMBER_BAZARR_URL");
+        set(&mut self.bazarr.api_key, "EMBER_BAZARR_API_KEY");
     }
 
     pub fn jellyfin_enabled(&self) -> bool {
@@ -354,6 +367,10 @@ impl Config {
 
     pub fn trakt_enabled(&self) -> bool {
         !self.trakt.client_id.is_empty()
+    }
+
+    pub fn bazarr_enabled(&self) -> bool {
+        !self.bazarr.url.is_empty() && !self.bazarr.api_key.is_empty()
     }
 
     /// `ember.db` location: `paths.db`, else `$XDG_DATA_HOME/ember/ember.db`.
@@ -402,6 +419,7 @@ impl Config {
             self.mdblist.api_key.as_str(),
             self.trakt.client_id.as_str(),
             self.trakt.client_secret.as_str(),
+            self.bazarr.api_key.as_str(),
         ]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -440,6 +458,8 @@ impl fmt::Debug for Config {
                 &set_or_not(&self.trakt.client_secret),
             )
             .field("trakt.token_path", &self.trakt_token_path())
+            .field("bazarr.url", &set_or_not(&self.bazarr.url))
+            .field("bazarr.api_key", &set_or_not(&self.bazarr.api_key))
             .field("live.favourites", &self.live.favourites.len())
             .field("live.groups", &self.live.groups.len())
             .field("display.idle_standby_mins", &self.display.idle_standby_mins)
@@ -566,5 +586,38 @@ client_id = "cid-777"
         assert_eq!(c.display.idle_standby_mins, 30);
         let c = Config::parse("[display]\n").unwrap();
         assert_eq!(c.display.idle_standby_mins, 15);
+    }
+
+    #[test]
+    fn bazarr_config_env_and_redaction() {
+        let mut c = Config::parse(
+            r#"
+[bazarr]
+url = "http://bazarr-host.lan:6767"
+api_key = "bazarr-secret-key"
+languages = ["en", "de"]
+"#,
+        )
+        .unwrap();
+        assert!(c.bazarr_enabled());
+        assert_eq!(c.bazarr.languages, vec!["en", "de"]);
+
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("bazarr-host"), "url leaked in {dbg}");
+        assert!(!dbg.contains("bazarr-secret-key"), "key leaked in {dbg}");
+
+        let scrubbed = c.scrub("POST http://bazarr-host.lan:6767/api?k=bazarr-secret-key");
+        assert!(!scrubbed.contains("bazarr-secret-key"), "{scrubbed}");
+
+        c.apply_env(|k| match k {
+            "EMBER_BAZARR_URL" => Some("http://override:6767".into()),
+            "EMBER_BAZARR_API_KEY" => Some("env-key".into()),
+            _ => None,
+        });
+        assert_eq!(c.bazarr.url, "http://override:6767");
+        assert_eq!(c.bazarr.api_key, "env-key");
+
+        let empty = Config::parse("").unwrap();
+        assert!(!empty.bazarr_enabled());
     }
 }

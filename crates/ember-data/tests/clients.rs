@@ -2,12 +2,16 @@
 //! credentials exist to record live responses) served by a local wiremock server.
 
 use ember_data::catalogue::{live_from, sanity_check, CatalogueBuilder};
+use ember_data::clients::bazarr::{
+    find_subtitles_via_bazarr_with_delays, Bazarr, BazarrTarget,
+};
 use ember_data::clients::jellyfin::{Jellyfin, PlaybackReport, Routes};
 use ember_data::clients::mdblist::{LookupIds, Mdblist};
+use ember_data::clients::opensubtitles::{OpenSubtitles, RemoteSubtitle};
 use ember_data::clients::trakt::{load_token, save_token, Trakt, TraktToken};
 use ember_data::clients::xtream::{StreamKind, Xtream};
 use ember_data::clients::{http_client, ClientError};
-use ember_data::config::{JellyfinConfig, TraktConfig, XtreamConfig};
+use ember_data::config::{BazarrConfig, JellyfinConfig, TraktConfig, XtreamConfig};
 use ember_data::model::*;
 use ember_data::store::Store;
 use std::time::Duration;
@@ -1140,4 +1144,640 @@ fn trakt_secrets_never_debug_print_and_token_file_is_private() {
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+}
+
+// ------------------------------------------------------------------ Bazarr
+
+const BAZARR_KEY: &str = "bazarr-secret-key-xyz";
+
+fn bazarr(server: &MockServer) -> Bazarr {
+    Bazarr::new(
+        http_client(),
+        &BazarrConfig {
+            url: format!("{}/", server.uri()),
+            api_key: BAZARR_KEY.into(),
+            languages: vec![],
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn bazarr_movie_matching_and_fallback_languages() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/movies"))
+        .and(query_param("start", "0"))
+        .and(query_param("length", "-1"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {
+                    "radarrId": 10,
+                    "title": "Arrival",
+                    "year": 2016,
+                    "tmdbId": 329865,
+                    "imdbId": "tt2543164",
+                    "missing_subtitles": [
+                        { "code2": "en", "forced": false, "hi": true }
+                    ]
+                },
+                {
+                    "radarrId": 20,
+                    "title": "The Matrix",
+                    "year": 1999,
+                    "tmdbId": "603",
+                    "imdbId": "tt0133093",
+                    "missing_subtitles": []
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // Arrival: uses missing_subtitles (en, forced=false, hi=true)
+    Mock::given(method("PATCH"))
+        .and(path("/api/movies/subtitles"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .and(query_param("radarrid", "10"))
+        .and(query_param("language", "en"))
+        .and(query_param("forced", "false"))
+        .and(query_param("hi", "true"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Matrix: missing_subtitles is empty -> falls back to ["en", "tr"]
+    Mock::given(method("PATCH"))
+        .and(path("/api/movies/subtitles"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .and(query_param("radarrid", "20"))
+        .and(query_param("language", "en"))
+        .and(query_param("forced", "false"))
+        .and(query_param("hi", "false"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/movies/subtitles"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .and(query_param("radarrid", "20"))
+        .and(query_param("language", "tr"))
+        .and(query_param("forced", "false"))
+        .and(query_param("hi", "false"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let bz = bazarr(&server);
+
+    // 1. Match by tmdbId (integer in JSON)
+    let r1 = bz
+        .search_and_download(&BazarrTarget::Movie {
+            tmdb: Some("329865".into()),
+            imdb: None,
+            title: "Wrong Title".into(),
+            year: None,
+        })
+        .await
+        .unwrap();
+    assert!(r1.matched);
+    assert_eq!(r1.requested, 1);
+    assert_eq!(r1.languages, vec!["en"]);
+
+    // 2. Match by imdbId (case-insensitive)
+    let r2 = bz
+        .search_and_download(&BazarrTarget::Movie {
+            tmdb: None,
+            imdb: Some("TT0133093".into()),
+            title: "Wrong Title".into(),
+            year: None,
+        })
+        .await
+        .unwrap();
+    assert!(r2.matched);
+    assert_eq!(r2.requested, 2);
+    assert_eq!(r2.languages, vec!["en", "tr"]);
+
+    // 3. Match by title + year fallback
+    let r3 = bz
+        .search_and_download(&BazarrTarget::Movie {
+            tmdb: None,
+            imdb: None,
+            title: "The Matrix".into(),
+            year: Some(1999),
+        })
+        .await
+        .unwrap();
+    assert!(r3.matched);
+    assert_eq!(r3.requested, 2);
+
+    // 4. Unmatched item
+    let r4 = bz
+        .search_and_download(&BazarrTarget::Movie {
+            tmdb: Some("999999".into()),
+            imdb: None,
+            title: "Nonexistent".into(),
+            year: Some(2025),
+        })
+        .await
+        .unwrap();
+    assert!(!r4.matched);
+    assert_eq!(r4.requested, 0);
+    assert!(r4.languages.is_empty());
+}
+
+#[tokio::test]
+async fn bazarr_episode_matching_and_download() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/series"))
+        .and(query_param("start", "0"))
+        .and(query_param("length", "-1"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {
+                    "sonarrSeriesId": 42,
+                    "title": "Severance",
+                    "tvdbId": 371980,
+                    "imdbId": "tt11280740"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/episodes"))
+        .and(query_param("seriesid[]", "42"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {
+                    "sonarrEpisodeId": 701,
+                    "season": 1,
+                    "episode": 2,
+                    "missing_subtitles": [
+                        { "code2": "tr", "forced": false, "hi": false }
+                    ]
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/episodes/subtitles"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .and(query_param("seriesid", "42"))
+        .and(query_param("episodeid", "701"))
+        .and(query_param("language", "tr"))
+        .and(query_param("forced", "false"))
+        .and(query_param("hi", "false"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let bz = bazarr(&server);
+    let res = bz
+        .search_and_download(&BazarrTarget::Episode {
+            tvdb: Some("371980".into()),
+            imdb: None,
+            title: "Severance".into(),
+            season: 1,
+            episode: 2,
+        })
+        .await
+        .unwrap();
+    assert!(res.matched);
+    assert_eq!(res.requested, 1);
+    assert_eq!(res.languages, vec!["tr"]);
+}
+
+#[tokio::test]
+async fn bazarr_find_subtitles_end_to_end_with_jellyfin() {
+    let bz_server = MockServer::start().await;
+    let jf_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/movies"))
+        .and(header("X-API-KEY", BAZARR_KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {
+                    "radarrId": 10,
+                    "title": "Arrival",
+                    "year": 2016,
+                    "tmdbId": "329865",
+                    "missing_subtitles": [{ "code2": "en", "forced": false, "hi": false }]
+                }
+            ]
+        })))
+        .mount(&bz_server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/movies/subtitles"))
+        .and(query_param("radarrid", "10"))
+        .and(query_param("language", "en"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&bz_server)
+        .await;
+
+    // First PlaybackInfo (before search): 1 embedded stream (index 2).
+    Mock::given(method("GET"))
+        .and(path("/Items/jm1/PlaybackInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "MediaSources": [{
+                "MediaStreams": [
+                    { "Type": "Video", "Index": 0 },
+                    {
+                        "Type": "Subtitle",
+                        "Index": 2,
+                        "Language": "eng",
+                        "DisplayTitle": "English",
+                        "Codec": "subrip",
+                        "IsTextSubtitleStream": true,
+                        "IsExternal": false
+                    },
+                    {
+                        "Type": "Subtitle",
+                        "Index": 3,
+                        "Language": "eng",
+                        "DisplayTitle": "PGS",
+                        "Codec": "PGSSUB",
+                        "IsTextSubtitleStream": false,
+                        "IsExternal": false
+                    }
+                ]
+            }]
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&jf_server)
+        .await;
+
+    // Refresh call
+    Mock::given(method("POST"))
+        .and(path("/Items/jm1/Refresh"))
+        .and(query_param("MetadataRefreshMode", "Default"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&jf_server)
+        .await;
+
+    // Second PlaybackInfo (after refresh): new external SRT stream (index 4).
+    Mock::given(method("GET"))
+        .and(path("/Items/jm1/PlaybackInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "MediaSources": [{
+                "MediaStreams": [
+                    { "Type": "Video", "Index": 0 },
+                    {
+                        "Type": "Subtitle",
+                        "Index": 2,
+                        "Language": "eng",
+                        "DisplayTitle": "English",
+                        "Codec": "subrip",
+                        "IsTextSubtitleStream": true,
+                        "IsExternal": false
+                    },
+                    {
+                        "Type": "Subtitle",
+                        "Index": 4,
+                        "Language": "eng",
+                        "DisplayTitle": "English (External)",
+                        "Codec": "srt",
+                        "IsTextSubtitleStream": true,
+                        "IsExternal": true
+                    }
+                ]
+            }]
+        })))
+        .mount(&jf_server)
+        .await;
+
+    let bz = bazarr(&bz_server);
+    let jf = jellyfin(&jf_server);
+    assert_eq!(
+        jf.subtitle_url("jm1", 4, "srt"),
+        format!("{}/Videos/jm1/jm1/Subtitles/4/0/Stream.srt", jf_server.uri())
+    );
+
+    let outcome = find_subtitles_via_bazarr_with_delays(
+        &bz,
+        &jf,
+        "jm1",
+        &BazarrTarget::Movie {
+            tmdb: Some("329865".into()),
+            imdb: None,
+            title: "Arrival".into(),
+            year: Some(2016),
+        },
+        &[Duration::from_millis(5), Duration::from_millis(5)],
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.matched);
+    assert_eq!(outcome.requested_languages, vec!["en"]);
+    assert_eq!(outcome.added.len(), 1);
+    assert_eq!(outcome.added[0].index, 4);
+    assert!(outcome.added[0].is_external);
+    assert_eq!(outcome.all.len(), 2);
+}
+
+#[test]
+fn store_bazarr_target_lookup() {
+    use ember_data::store::write::{JellyfinEpisodeRow, JellyfinItemRow};
+
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .replace_jellyfin_library(
+            &[
+                JellyfinItemRow {
+                    id: "m1".into(),
+                    kind: "movie".into(),
+                    title: "Arrival".into(),
+                    sort_name: "Arrival".into(),
+                    year: Some(2016),
+                    imdb: Some("tt2543164".into()),
+                    tmdb: Some("329865".into()),
+                    tvdb: None,
+                    overview: String::new(),
+                    genres: String::new(),
+                    runtime_secs: 6960,
+                    played: false,
+                    position_secs: 0,
+                    last_played: 0,
+                    date_added: 0,
+                    unplayed: 0,
+                    season_count: 0,
+                    rating: None,
+                    poster: String::new(),
+                    backdrop: String::new(),
+                    logo: String::new(),
+                    fileinfo: String::new(),
+                    people: "[]".into(),
+                },
+                JellyfinItemRow {
+                    id: "s1".into(),
+                    kind: "show".into(),
+                    title: "Severance".into(),
+                    sort_name: "Severance".into(),
+                    year: Some(2022),
+                    imdb: Some("tt11280740".into()),
+                    tmdb: None,
+                    tvdb: Some("371980".into()),
+                    overview: String::new(),
+                    genres: String::new(),
+                    runtime_secs: 3000,
+                    played: false,
+                    position_secs: 0,
+                    last_played: 0,
+                    date_added: 0,
+                    unplayed: 1,
+                    season_count: 1,
+                    rating: None,
+                    poster: String::new(),
+                    backdrop: String::new(),
+                    logo: String::new(),
+                    fileinfo: String::new(),
+                    people: "[]".into(),
+                },
+            ],
+            &[JellyfinEpisodeRow {
+                id: "e1".into(),
+                series_id: "s1".into(),
+                series_name: "Severance".into(),
+                season: 1,
+                episode: 2,
+                title: "Half Loop".into(),
+                overview: String::new(),
+                runtime_secs: 3000,
+                played: false,
+                position_secs: 0,
+                last_played: 0,
+                thumb: String::new(),
+                fileinfo: String::new(),
+            }],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.bazarr_target(&ItemRef::jf(Kind::Movie, "m1")).unwrap(),
+        Some(BazarrTarget::Movie {
+            tmdb: Some("329865".into()),
+            imdb: Some("tt2543164".into()),
+            title: "Arrival".into(),
+            year: Some(2016),
+        })
+    );
+    assert_eq!(
+        store
+            .bazarr_target(&ItemRef::jf(Kind::Episode, "e1"))
+            .unwrap(),
+        Some(BazarrTarget::Episode {
+            tvdb: Some("371980".into()),
+            imdb: Some("tt11280740".into()),
+            title: "Severance".into(),
+            season: 1,
+            episode: 2,
+        })
+    );
+    assert_eq!(
+        store.bazarr_target(&ItemRef::jf(Kind::Show, "s1")).unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .bazarr_target(&ItemRef::trex(Kind::Movie, "m1"))
+            .unwrap(),
+        None
+    );
+}
+
+// ------------------------------------------------------------------ OpenSubtitles & subtitle_lookup
+
+#[tokio::test]
+async fn opensubtitles_search_movie_and_episode() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/subtitles/movie/tt0133093.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subtitles": [
+                { "lang": "spa", "url": "https://subs.example/es.srt" },
+                { "lang": "tur", "url": "https://subs.example/tr-1.srt" },
+                { "lang": "eng", "url": "https://subs.example/en-1.srt" },
+                { "lang": "tur", "url": "https://subs.example/tr-2.srt" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/subtitles/series/tt0903747:2:5.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subtitles": [
+                { "lang": "eng", "url": "https://subs.example/ep-en.srt" },
+                { "lang": "tur", "url": "https://subs.example/ep-tr.srt" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let os = OpenSubtitles::with_base(http_client(), server.uri());
+    let movie_subs = os
+        .search_movie("tt0133093", &["en".into(), "tr".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        movie_subs,
+        vec![
+            RemoteSubtitle {
+                lang: "en".into(),
+                title: "English".into(),
+                url: "https://subs.example/en-1.srt".into(),
+            },
+            RemoteSubtitle {
+                lang: "tr".into(),
+                title: "Turkish".into(),
+                url: "https://subs.example/tr-1.srt".into(),
+            },
+        ]
+    );
+
+    let ep_subs = os
+        .search_episode("tt0903747", 2, 5, &["tr".into(), "en".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        ep_subs,
+        vec![
+            RemoteSubtitle {
+                lang: "tr".into(),
+                title: "Turkish".into(),
+                url: "https://subs.example/ep-tr.srt".into(),
+            },
+            RemoteSubtitle {
+                lang: "en".into(),
+                title: "English".into(),
+                url: "https://subs.example/ep-en.srt".into(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mdblist_resolve_imdb_returns_id_and_handles_404() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/movie/603"))
+        .and(query_param("apikey", "secret-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ids": { "imdb": "tt0133093", "tmdb": 603 }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tmdb/show/999999"))
+        .and(query_param("apikey", "secret-key"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let mdb = Mdblist::with_base(http_client(), "secret-key", &server.uri()).unwrap();
+    assert_eq!(
+        mdb.resolve_imdb(Kind::Movie, "603").await.unwrap(),
+        Some("tt0133093".into())
+    );
+    assert_eq!(
+        mdb.resolve_imdb(Kind::Episode, "999999").await.unwrap(),
+        None
+    );
+}
+
+#[test]
+fn store_subtitle_lookup_trex_movie_and_episode() {
+    use ember_data::store::write::{TrexCatalogue, TrexEpisodeRow, TrexMovieRow, TrexSeriesRow};
+
+    let mut store = Store::open_in_memory().unwrap();
+    let cat = TrexCatalogue {
+        categories: vec![],
+        movies: vec![TrexMovieRow {
+            stream_id: 101,
+            title: "The Matrix".into(),
+            norm: "the matrix".into(),
+            mkey: "matrix".into(),
+            year: Some(1999),
+            tmdb: Some("603".into()),
+            rating: None,
+            icon: String::new(),
+            added: 1,
+            ext: "mkv".into(),
+            name: "The Matrix".into(),
+            pref: 0,
+            categories: vec![],
+        }],
+        series: vec![TrexSeriesRow {
+            series_id: 201,
+            title: "Breaking Bad".into(),
+            norm: "breaking bad".into(),
+            mkey: "breaking bad".into(),
+            year: Some(2008),
+            tmdb: Some("1396".into()),
+            ..Default::default()
+        }],
+    };
+    store.replace_trex_catalogue(&cat).unwrap();
+    store
+        .mdblist_put(
+            "movie:tmdb:603",
+            200,
+            Some(r#"{"ids":{"imdb":"tt0133093"}}"#),
+        )
+        .unwrap();
+    store
+        .put_trex_details(
+            "show",
+            "201",
+            &serde_json::json!({ "info": { "imdb_id": "tt0903747" } }),
+            Some(&[TrexEpisodeRow {
+                id: "e201".into(),
+                season: 2,
+                episode: 5,
+                title: "Breakage".into(),
+                duration_secs: 2800,
+                ext: "mp4".into(),
+                ..Default::default()
+            }]),
+        )
+        .unwrap();
+
+    let movie = store
+        .subtitle_lookup(&ItemRef::trex(Kind::Movie, "101"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(movie.imdb.as_deref(), Some("tt0133093"));
+    assert_eq!(movie.tmdb.as_deref(), Some("603"));
+    assert_eq!(movie.kind, Kind::Movie);
+    assert_eq!(movie.season, None);
+    assert_eq!(movie.episode, None);
+
+    let ep = store
+        .subtitle_lookup(&ItemRef::trex(Kind::Episode, "e201"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ep.imdb.as_deref(), Some("tt0903747"));
+    assert_eq!(ep.tmdb.as_deref(), Some("1396"));
+    assert_eq!(ep.kind, Kind::Episode);
+    assert_eq!(ep.season, Some(2));
+    assert_eq!(ep.episode, Some(5));
+
+    assert!(store
+        .subtitle_lookup(&ItemRef::trex(Kind::Show, "201"))
+        .unwrap()
+        .is_none());
 }

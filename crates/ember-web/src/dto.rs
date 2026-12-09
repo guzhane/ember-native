@@ -272,6 +272,16 @@ pub struct PlayDto {
     pub play_session_id: String,
     pub item: ItemRefDto,
     pub subtitles: Vec<SubtitleDto>,
+    pub can_find_subtitles: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FindSubtitlesResp {
+    /// "found" | "not_found" | "unavailable" | "error"
+    pub status: String,
+    pub message: String,
+    pub added: Vec<SubtitleDto>,
+    pub subtitles: Vec<SubtitleDto>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

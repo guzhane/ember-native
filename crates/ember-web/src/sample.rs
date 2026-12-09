@@ -1076,6 +1076,7 @@ pub fn play(source: &str, kind: &str, id: &str, play_session_id: String) -> Opti
                 id: sid.to_string(),
             },
             subtitles: Vec::new(),
+            can_find_subtitles: false,
         });
     }
     let e = find_entry(source, kind, id);
@@ -1126,5 +1127,6 @@ pub fn play(source: &str, kind: &str, id: &str, play_session_id: String) -> Opti
             id: play_id,
         },
         subtitles: Vec::new(),
+        can_find_subtitles: false,
     })
 }

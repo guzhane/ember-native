@@ -25,6 +25,11 @@ api_key = "YOUR_MDBLIST_API_KEY"
 client_id = "YOUR_TRAKT_CLIENT_ID"
 token_path = "~/.config/ember/trakt_token.json"
 
+# [bazarr]
+# url = "http://gont:6767"
+# api_key = "YOUR_BAZARR_API_KEY"
+# languages = ["en", "tr"]
+
 [live]
 favourites = [
   # Turkish favourites

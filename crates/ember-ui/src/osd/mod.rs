@@ -99,6 +99,12 @@ pub struct PlaybackState {
     /// Live TV: the quick channel list and the index of the playing channel in it.
     pub channels: Vec<Channel>,
     pub current_channel: usize,
+    /// The subtitles picker offers "Find subtitles" (Jellyfin movie / episode, Bazarr set up).
+    pub can_find_subtitles: bool,
+    /// A Bazarr search for the playing item is running.
+    pub finding_subtitles: bool,
+    /// Short status line from the last subtitle search, shown as a pill until the app clears it.
+    pub subtitle_notice: String,
 }
 
 // ---- labels (pure, unit-tested) -----------------------------------------------------
@@ -284,6 +290,10 @@ const BTN_GAP: f32 = 14.0;
 const PANEL_BOTTOM: f32 = BTN_TOP - 24.0;
 const PICKER_ROWS: usize = 8;
 const CHANNEL_ROWS: usize = 7;
+// Subtitle notice pill, top left (the clock sits top right).
+const NOTICE_TOP: f32 = 52.0;
+const NOTICE_H: f32 = 52.0;
+const NOTICE_PAD: f32 = 24.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
@@ -368,6 +378,9 @@ struct Derived {
     /// Which picker rows carry the check mark.
     selected: Vec<bool>,
     current_channel: usize,
+    can_find_subtitles: bool,
+    finding_subtitles: bool,
+    subtitle_notice: String,
 }
 
 pub struct Osd {
@@ -447,11 +460,16 @@ impl Osd {
                     || self.d.selected != before.selected
                     || self.d.clock != before.clock
                     || self.d.current_channel != before.current_channel
+                    || self.d.can_find_subtitles != before.can_find_subtitles
+                    || self.d.finding_subtitles != before.finding_subtitles
+                    || self.d.subtitle_notice != before.subtitle_notice
                     || channels_before.as_ref() != Some(&self.st.channels)
             }
             None => self.d != before,
         };
-        (self.visible || self.fade.target() > 0.0) && changed
+        // The notice pill is drawn even while the OSD is hidden, so its changes always redraw.
+        let notice_changed = self.d.subtitle_notice != before.subtitle_notice;
+        (self.visible || self.fade.target() > 0.0 || notice_changed) && changed
     }
 
     /// Replace the whole view model (a new item started). Same return as [`Osd::update`].
@@ -617,6 +635,9 @@ impl Osd {
                 .map(|t| t.selected)
                 .collect(),
             current_channel: st.current_channel,
+            can_find_subtitles: st.can_find_subtitles,
+            finding_subtitles: st.finding_subtitles,
+            subtitle_notice: st.subtitle_notice.clone(),
         };
     }
 
@@ -682,9 +703,18 @@ impl Osd {
     fn picker_len(&self, kind: PickerKind) -> usize {
         match kind {
             PickerKind::Audio => self.st.audio.len(),
-            PickerKind::Subtitles => self.st.subtitles.len() + 1,
+            PickerKind::Subtitles => {
+                1 + self.st.subtitles.len() + usize::from(self.st.can_find_subtitles)
+            }
             PickerKind::Channels => self.st.channels.len(),
         }
+    }
+
+    /// Index of the "Find subtitles" action row, present only when a search is possible.
+    fn find_row(&self) -> Option<usize> {
+        self.st
+            .can_find_subtitles
+            .then_some(1 + self.st.subtitles.len())
     }
 
     fn open_picker(&mut self, kind: PickerKind, opener: usize, now: Instant) -> Outcome {
@@ -761,6 +791,16 @@ impl Osd {
             Key::Down if p.focus + 1 < len => move_to(self, p.focus + 1),
             Key::Ok => {
                 self.picker = None;
+                if p.kind == PickerKind::Subtitles && Some(p.focus) == self.find_row() {
+                    // A search already running is not started twice.
+                    if self.st.finding_subtitles {
+                        self.refresh();
+                        return Outcome::Changed;
+                    }
+                    self.st.finding_subtitles = true;
+                    self.refresh();
+                    return Outcome::Command(Command::FindSubtitles);
+                }
                 let cmd = match p.kind {
                     PickerKind::Audio => {
                         let id = self.st.audio[p.focus].id;
@@ -995,6 +1035,25 @@ impl Osd {
         }
     }
 
+    /// Status pill for the last subtitle search, top left. Drawn whether or not the OSD is up,
+    /// so a result that arrives while the OSD is hidden still shows.
+    fn draw_notice(&self, r: &mut Renderer) {
+        let text = &self.d.subtitle_notice;
+        if text.is_empty() {
+            return;
+        }
+        let st = style(Weight::Medium, 24.0, c::TEXT);
+        let w = r.measure(text, &st);
+        let pill = Rect::new(MARGIN, NOTICE_TOP, w + 2.0 * NOTICE_PAD, NOTICE_H);
+        r.fill(pill, NOTICE_H / 2.0, c::DIM_BG);
+        r.label(
+            Rect::new(pill.x + NOTICE_PAD, pill.y, w + 1.0, pill.h),
+            text,
+            &st,
+            Align::Left,
+        );
+    }
+
     fn draw_picker(&self, r: &mut Renderer, p: &Picker, now: Instant) {
         let channels = p.kind == PickerKind::Channels;
         let len = self.picker_len(p.kind);
@@ -1051,25 +1110,36 @@ impl Osd {
                 r.fill(row, 12.0, c::PILL_ON.fade(amount));
             }
             let focused = amount > 0.5;
+            let action = p.kind == PickerKind::Subtitles && Some(i) == self.find_row();
             let selected = match p.kind {
                 PickerKind::Audio => self.st.audio[i].selected,
                 PickerKind::Subtitles if i == 0 => !self.st.subtitles.iter().any(|t| t.selected),
+                // The action row is never checked.
+                PickerKind::Subtitles if action => false,
                 PickerKind::Subtitles => self.st.subtitles[i - 1].selected,
                 PickerKind::Channels => i == self.d.current_channel,
             };
             let color = if focused {
                 c::INK
-            } else if selected {
+            } else if selected || action {
                 c::ACCENT
             } else {
                 c::TEXT2
             };
-            let weight = if focused || selected {
+            let weight = if focused || selected || action {
                 Weight::SemiBold
             } else {
                 Weight::Medium
             };
-            if channels {
+            if action {
+                let label = if self.st.finding_subtitles {
+                    "Searching subtitles…"
+                } else {
+                    "Find subtitles"
+                };
+                let text = Rect::new(row.x + 20.0, row.y, row.w - 72.0, row.h);
+                r.label(text, label, &style(weight, 24.0, color), Align::Left);
+            } else if channels {
                 let ch = &self.st.channels[i];
                 let num = Rect::new(row.x + 20.0, row.y, num_w + 1.0, row.h);
                 r.label(
@@ -1232,6 +1302,7 @@ impl Screen for Osd {
     }
 
     fn draw(&self, r: &mut Renderer, now: Instant) {
+        self.draw_notice(r);
         let a = self.fade.get(now);
         if a <= 0.0 {
             return;

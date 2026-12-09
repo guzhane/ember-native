@@ -2,8 +2,10 @@
 //! [`crate::mask::mask_url`] before it leaves this module: `reqwest::Error` prints the request
 //! URL, which for Xtream and MDBList carries credentials.
 
+pub mod bazarr;
 pub mod jellyfin;
 pub mod mdblist;
+pub mod opensubtitles;
 pub mod trakt;
 pub mod xtream;
 
