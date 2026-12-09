@@ -56,6 +56,27 @@ use serde::Deserialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+fn de_string_or_seq<'de, D>(de: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(de)? {
+        OneOrMany::One(s) => s,
+        OneOrMany::Many(v) => v
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(","),
+    })
+}
+
 /// Jellyfin server access.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -76,7 +97,9 @@ pub struct XtreamConfig {
     pub base_url: String,
     pub username: String,
     pub password: String,
-    /// Only categories whose name starts with this prefix are indexed (empty: all).
+    /// Only categories whose name starts with this prefix (or comma-separated list of prefixes)
+    /// are indexed (empty: all). Accepts either a string (`"EN"`) or a list (`["EN", "TR"]`).
+    #[serde(deserialize_with = "de_string_or_seq")]
     pub lang_prefix: String,
     /// Category ids whose copies count as CAM (ranked last, never in Spotlight).
     pub cam_categories: Vec<String>,

@@ -82,25 +82,32 @@ pub fn match_key(title: &str) -> String {
 /// Regex for the configured VOD category/title language prefix (`EN` matches `|EN| ` and
 /// `EN - `), or `None` when the prefix is blank.
 pub fn prefix_re(prefix: &str) -> Option<Regex> {
-    let p = prefix.trim();
-    if p.is_empty() {
+    let parts: Vec<&str> = prefix
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
         return None;
     }
-    let esc = regex_lite::escape(p);
     let alnum = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric());
-    let pat = if alnum(p) {
-        format!(r"^(?:\|?{esc}\|\s*|{esc}\s*-\s*)")
-    } else {
-        let bare = p.trim_matches(|c| "|[]():- ".contains(c)).trim();
-        if alnum(bare) && bare != p {
-            format!(
-                r"^(?:{esc}\s*(?:-\s*)?|{}\s*-\s*)",
-                regex_lite::escape(bare)
-            )
-        } else {
-            format!(r"^{esc}\s*")
-        }
-    };
+    let alts: Vec<String> = parts
+        .into_iter()
+        .map(|p| {
+            let esc = regex_lite::escape(p);
+            if alnum(p) {
+                format!(r"(?:\|?{esc}\|\s*|{esc}\s*-\s*)")
+            } else {
+                let bare = p.trim_matches(|c| "|[]():- ".contains(c)).trim();
+                if alnum(bare) && bare != p {
+                    format!(r"(?:{esc}\s*(?:-\s*)?|{}\s*-\s*)", regex_lite::escape(bare))
+                } else {
+                    format!(r"{esc}\s*")
+                }
+            }
+        })
+        .collect();
+    let pat = format!(r"^(?:{})", alts.join("|"));
     Regex::new(&pat).ok()
 }
 
