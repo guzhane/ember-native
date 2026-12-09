@@ -2310,6 +2310,79 @@ html, body {
   object-fit: contain;
 }
 
+#video-el::cue {
+  opacity: 0;
+  background: transparent;
+}
+
+.subtitle-overlay {
+  position: absolute;
+  left: 120px;
+  right: 120px;
+  bottom: 92px;
+  z-index: 4;
+  pointer-events: none;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-direction: column;
+  flex-direction: column;
+  -webkit-align-items: center;
+  align-items: center;
+  text-align: center;
+  line-height: 1.32;
+  font-family: 'Figtree', sans-serif;
+  font-weight: 600;
+}
+
+.subtitle-overlay:empty {
+  display: none;
+}
+
+.subtitle-cue {
+  display: inline-block;
+  max-width: 100%;
+  padding: 6px 18px;
+  border-radius: 10px;
+  margin-top: 6px;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+
+.subtitle-overlay.sub-size-small { font-size: 38px; }
+.subtitle-overlay.sub-size-medium { font-size: 48px; }
+.subtitle-overlay.sub-size-large { font-size: 58px; }
+.subtitle-overlay.sub-size-xlarge { font-size: 70px; }
+
+.subtitle-overlay.sub-pos-low { bottom: 52px; }
+.subtitle-overlay.sub-pos-medium { bottom: 92px; }
+.subtitle-overlay.sub-pos-high { bottom: 144px; }
+
+.subtitle-overlay.sub-bg-none .subtitle-cue {
+  background: transparent;
+  padding: 2px 10px;
+  text-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.95),
+    0 0 10px rgba(0, 0, 0, 0.85),
+    -2px -2px 0 rgba(0, 0, 0, 0.85),
+    2px -2px 0 rgba(0, 0, 0, 0.85),
+    -2px 2px 0 rgba(0, 0, 0, 0.85),
+    2px 2px 0 rgba(0, 0, 0, 0.85);
+}
+
+.subtitle-overlay.sub-bg-subtle .subtitle-cue {
+  background: rgba(0, 0, 0, 0.45);
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.85);
+}
+
+.subtitle-overlay.sub-bg-dark .subtitle-cue {
+  background: rgba(0, 0, 0, 0.78);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+}
+
+.subtitle-overlay.sub-color-white .subtitle-cue { color: #FFFFFF; }
+.subtitle-overlay.sub-color-warm .subtitle-cue { color: #F5E6C8; }
+.subtitle-overlay.sub-color-yellow .subtitle-cue { color: #F5C518; }
+
 .ember-loader {
   position: absolute;
   top: 0;
@@ -2798,6 +2871,18 @@ html, body {
   flex: 1;
   min-width: 0;
   padding-right: 16px;
+}
+
+.osd-picker-row-val {
+  font-size: 20px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.6);
+  flex-shrink: 0;
+}
+
+.osd-picker-row.is-focused .osd-picker-row-val {
+  color: #141416;
+  color: var(--e-ink);
 }
 
 .osd-picker-row.is-selected {

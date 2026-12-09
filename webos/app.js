@@ -55,6 +55,7 @@
 
   var elPlayerRoot = document.getElementById('player-root');
   var elVideo = document.getElementById('video-el');
+  var elSubtitleOverlay = document.getElementById('subtitle-overlay');
   var elPlayerSpinner = document.getElementById('player-spinner');
   var elPlayerError = document.getElementById('player-error');
   var elOsd = document.getElementById('osd');
@@ -1899,6 +1900,181 @@
     }
   }
 
+  var STORAGE_SUB_STYLE_KEY = 'ember_sub_style_v1';
+  var SUB_STYLE_DEFS = [
+    {
+      key: 'size',
+      label: 'Size',
+      options: [
+        { id: 'small', label: 'Small' },
+        { id: 'medium', label: 'Medium' },
+        { id: 'large', label: 'Large' },
+        { id: 'xlarge', label: 'Extra Large' }
+      ]
+    },
+    {
+      key: 'position',
+      label: 'Position',
+      options: [
+        { id: 'low', label: 'Low' },
+        { id: 'medium', label: 'Medium' },
+        { id: 'high', label: 'High' }
+      ]
+    },
+    {
+      key: 'background',
+      label: 'Background',
+      options: [
+        { id: 'none', label: 'None' },
+        { id: 'subtle', label: 'Subtle' },
+        { id: 'dark', label: 'Dark' }
+      ]
+    },
+    {
+      key: 'color',
+      label: 'Color',
+      options: [
+        { id: 'white', label: 'White' },
+        { id: 'warm', label: 'Warm' },
+        { id: 'yellow', label: 'Yellow' }
+      ]
+    }
+  ];
+
+  function defaultSubStyle() {
+    return { size: 'medium', position: 'medium', background: 'none', color: 'white' };
+  }
+
+  function loadSubStyle() {
+    var st = defaultSubStyle();
+    try {
+      var raw = window.localStorage.getItem(STORAGE_SUB_STYLE_KEY);
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        for (var i = 0; i < SUB_STYLE_DEFS.length; i++) {
+          var def = SUB_STYLE_DEFS[i];
+          var val = parsed && parsed[def.key];
+          if (val) {
+            for (var j = 0; j < def.options.length; j++) {
+              if (def.options[j].id === val) {
+                st[def.key] = val;
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {}
+    return st;
+  }
+
+  var subStyle = loadSubStyle();
+
+  function saveSubStyle() {
+    try {
+      window.localStorage.setItem(STORAGE_SUB_STYLE_KEY, JSON.stringify(subStyle));
+    } catch (e) {}
+  }
+
+  function subStyleOptionLabel(key, id) {
+    for (var i = 0; i < SUB_STYLE_DEFS.length; i++) {
+      if (SUB_STYLE_DEFS[i].key === key) {
+        var opts = SUB_STYLE_DEFS[i].options;
+        for (var j = 0; j < opts.length; j++) {
+          if (opts[j].id === id) return opts[j].label;
+        }
+      }
+    }
+    return id || '';
+  }
+
+  function applySubStyle() {
+    if (!elSubtitleOverlay) return;
+    elSubtitleOverlay.className = 'subtitle-overlay'
+      + ' sub-size-' + subStyle.size
+      + ' sub-pos-' + subStyle.position
+      + ' sub-bg-' + subStyle.background
+      + ' sub-color-' + subStyle.color;
+  }
+
+  function cycleSubStyle(key, dir) {
+    var step = dir < 0 ? -1 : 1;
+    for (var i = 0; i < SUB_STYLE_DEFS.length; i++) {
+      var def = SUB_STYLE_DEFS[i];
+      if (def.key === key) {
+        var opts = def.options;
+        var curIdx = 0;
+        for (var j = 0; j < opts.length; j++) {
+          if (opts[j].id === subStyle[key]) { curIdx = j; break; }
+        }
+        var nextIdx = (curIdx + step + opts.length) % opts.length;
+        subStyle[key] = opts[nextIdx].id;
+        saveSubStyle();
+        applySubStyle();
+        return opts[nextIdx].label;
+      }
+    }
+    return '';
+  }
+
+  function formatCueHtml(rawText) {
+    var s = String(rawText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    /* Escape HTML first, then restore safe WebVTT inline formatting tags */
+    var esc = escapeHtml(s);
+    esc = esc.replace(/&lt;(\/?)(i|b|u)&gt;/gi, '<$1$2>');
+    esc = esc.replace(/&lt;[^&]*?&gt;/g, '');
+    return esc.replace(/\n/g, '<br>');
+  }
+
+  function clearSubtitleOverlay() {
+    if (elSubtitleOverlay) elSubtitleOverlay.innerHTML = '';
+  }
+
+  function renderActiveSubtitleCues() {
+    if (!elSubtitleOverlay) return;
+    var p = state.player;
+    var tt = elVideo && elVideo.textTracks;
+    if (!tt || p.selectedSubIdx < 0 || p.selectedSubIdx >= tt.length) {
+      elSubtitleOverlay.innerHTML = '';
+      return;
+    }
+    var track = tt[p.selectedSubIdx];
+    var cues = track && track.activeCues;
+    if (!cues || cues.length === 0) {
+      elSubtitleOverlay.innerHTML = '';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < cues.length; i++) {
+      var text = cues[i] && cues[i].text;
+      if (text) {
+        html += '<div class="subtitle-cue">' + formatCueHtml(text) + '</div>';
+      }
+    }
+    elSubtitleOverlay.innerHTML = html;
+  }
+
+  function applyActiveSubtitleTrack(trackIdx) {
+    var p = state.player;
+    p.selectedSubIdx = trackIdx;
+    var tt = elVideo && elVideo.textTracks;
+    if (tt) {
+      for (var ti = 0; ti < tt.length; ti++) {
+        tt[ti].oncuechange = null;
+        if (ti === trackIdx) {
+          tt[ti].mode = 'hidden';
+          tt[ti].oncuechange = renderActiveSubtitleCues;
+        } else {
+          tt[ti].mode = 'disabled';
+        }
+      }
+    }
+    applySubStyle();
+    renderActiveSubtitleCues();
+  }
+
+  applySubStyle();
+
   /* ========================================================================
      8. SETTINGS MODAL (settings.rs 1:1)
      ======================================================================== */
@@ -1955,9 +2131,19 @@
         html += '</div>';
       }
       html += '</div>';
+    } else if (s.level === 'subtitles') {
+      html += '<div class="settings-title">Subtitles</div>';
+      for (var si = 0; si < SUB_STYLE_DEFS.length; si++) {
+        var sd = SUB_STYLE_DEFS[si];
+        html += '<div class="settings-row" data-set-idx="' + si + '">';
+        html += '<span class="settings-row-label">' + escapeHtml(sd.label) + '</span>';
+        html += '<span class="settings-row-val">' + escapeHtml(subStyleOptionLabel(sd.key, subStyle[sd.key])) + '</span>';
+        html += '</div>';
+      }
     } else {
       var rootRows = [
         { label: 'Refresh Library', val: '' },
+        { label: 'Subtitles', val: subStyleOptionLabel('size', subStyle.size) + ' · ' + subStyleOptionLabel('background', subStyle.background) },
         { label: 'Server URL', val: shortHostOf(state.apiBase) },
         { label: 'System Info', val: '' },
         { label: 'Exit Ember', val: '' }
@@ -1977,8 +2163,15 @@
     updateFocus();
   }
 
-  function executeSettingsItem(idx) {
+  function executeSettingsItem(idx, dir) {
     var s = state.settings;
+    if (s.level === 'subtitles') {
+      var def = SUB_STYLE_DEFS[idx];
+      if (!def) return;
+      cycleSubStyle(def.key, dir || 1);
+      renderSettings();
+      return;
+    }
     if (s.level !== 'root') return;
     if (idx === 0) {
       state.home.data = null;
@@ -1988,6 +2181,11 @@
       switchPage(state.page, true);
       showToast('Refreshing library…');
     } else if (idx === 1) {
+      s.parentIdx = idx;
+      s.level = 'subtitles';
+      s.idx = 0;
+      renderSettings();
+    } else if (idx === 2) {
       openKeyboard({
         mode: 'url',
         title: 'Server URL',
@@ -2008,12 +2206,12 @@
           switchPage('home', true);
         }
       });
-    } else if (idx === 2) {
+    } else if (idx === 3) {
       s.parentIdx = idx;
       s.level = 'info';
       renderSettings();
       refreshSettingsSystemInfo();
-    } else if (idx === 3) {
+    } else if (idx === 4) {
       if (window.webOSSystem && typeof window.webOSSystem.platformBack === 'function') {
         window.webOSSystem.platformBack();
       } else {
@@ -2027,6 +2225,7 @@
      9. VIDEO PLAYER & PLAYBACK OSD (osd/mod.rs 1:1)
      ======================================================================== */
   function teardownVideoElement() {
+    clearSubtitleOverlay();
     try { elVideo.pause(); } catch (e) {}
     while (elVideo.firstChild) {
       elVideo.removeChild(elVideo.firstChild);
@@ -2123,6 +2322,7 @@
         tr.label = sub.label || sub.title || sub.lang || sub.language || ('Subtitle ' + (i + 1));
         tr.srclang = sub.lang || sub.language || 'en';
         tr.src = resolveUrl(sub.url);
+        tr.addEventListener('load', renderActiveSubtitleCues);
         elVideo.appendChild(tr);
       }
     }
@@ -2487,6 +2687,20 @@
       if (p.play && p.play.can_find_subtitles) {
         items.push({ value: 'find', action: 'find', label: p.findingSubtitles ? 'Searching subtitles…' : 'Find subtitles', active: false });
       }
+      if (!p.play || !p.play.live) {
+        items.push({ value: 'style', action: 'style', label: 'Subtitle style', val: subStyleOptionLabel('size', subStyle.size) + ' · ' + subStyleOptionLabel('background', subStyle.background), active: false });
+      }
+    } else if (kind === 'substyle') {
+      for (var si = 0; si < SUB_STYLE_DEFS.length; si++) {
+        var sd = SUB_STYLE_DEFS[si];
+        items.push({
+          value: sd.key,
+          action: 'substyle',
+          label: sd.label,
+          val: subStyleOptionLabel(sd.key, subStyle[sd.key]),
+          active: false
+        });
+      }
     } else if (kind === 'channels') {
       for (var ci = 0; ci < p.liveChannels.length; ci++) {
         var ch = p.liveChannels[ci];
@@ -2516,7 +2730,7 @@
     var leftX = openerAct ? openerAct.x : 96;
     if (leftX > 1920 - 96 - panelW) leftX = 1920 - 96 - panelW;
 
-    var titleMap = { audio: 'Audio', subtitles: 'Subtitles', channels: 'Channels' };
+    var titleMap = { audio: 'Audio', subtitles: 'Subtitles', substyle: 'Subtitle Style', channels: 'Channels' };
     var html = '<div class="osd-picker-head">' + escapeHtml(titleMap[kind] || '') + '</div>';
     html += '<div class="osd-picker-clip"><div class="osd-picker-track" id="osd-drawer-track">';
 
@@ -2544,6 +2758,7 @@
         var row = items[k];
         html += '<div class="osd-picker-row' + (row.active ? ' is-selected' : '') + (row.action ? ' is-action' : '') + '" data-osd-didx="' + k + '">';
         html += '<span class="osd-picker-row-label">' + escapeHtml(row.label) + '</span>';
+        if (row.val) html += '<span class="osd-picker-row-val">' + escapeHtml(row.val) + '</span>';
         if (row.active) html += svgCheckHtml();
         html += '</div>';
       }
@@ -2587,15 +2802,19 @@
         findSubtitlesViaBazarr();
         return;
       }
-      p.selectedSubIdx = it.value;
-      var tt = elVideo.textTracks;
-      if (tt) {
-        for (var ti = 0; ti < tt.length; ti++) {
-          tt[ti].mode = (ti === it.value) ? 'showing' : 'disabled';
-        }
+      if (it.action === 'style') {
+        openOsdDrawer('substyle', p.drawerOpenerIdx);
+        return;
       }
+      applyActiveSubtitleTrack(it.value);
       showToast('Subtitles: ' + it.label, true);
       closeOsdDrawer();
+    } else if (p.drawer === 'substyle') {
+      cycleSubStyle(it.value, 1);
+      var keepIdx = idx;
+      openOsdDrawer('substyle', p.drawerOpenerIdx);
+      state.player.drawerIdx = keepIdx;
+      updateFocus();
     } else if (p.drawer === 'channels') {
       var chIdx = it.value;
       var ch = p.liveChannels[chIdx];
@@ -2678,14 +2897,12 @@
         tr.label = sub.label || sub.title || sub.lang || sub.language || ('Subtitle ' + (a + 1));
         tr.srclang = sub.lang || sub.language || 'en';
         tr.src = src;
+        tr.addEventListener('load', renderActiveSubtitleCues);
         elVideo.appendChild(tr);
       }
 
       if (newTrackIdx !== -1 && elVideo.textTracks) {
-        p.selectedSubIdx = newTrackIdx;
-        for (var ti = 0; ti < elVideo.textTracks.length; ti++) {
-          elVideo.textTracks[ti].mode = (ti === newTrackIdx) ? 'showing' : 'disabled';
-        }
+        applyActiveSubtitleTrack(newTrackIdx);
       }
 
       buildOsdActions();
@@ -2820,7 +3037,7 @@
 
     /* 4. SETTINGS */
     if (state.layer === 'settings') {
-      if (state.settings.level === 'root') {
+      if (state.settings.level === 'root' || state.settings.level === 'subtitles') {
         var sEl = elSettingsOverlay.querySelector('[data-set-idx="' + state.settings.idx + '"]');
         if (sEl) sEl.classList.add('is-focused');
       }
@@ -3623,11 +3840,23 @@
       }
       return;
     }
+    if (s.level === 'subtitles') {
+      if (action === 'up') {
+        if (s.idx > 0) { s.idx--; updateFocus(); }
+      } else if (action === 'down') {
+        if (s.idx < SUB_STYLE_DEFS.length - 1) { s.idx++; updateFocus(); }
+      } else if (action === 'left') {
+        executeSettingsItem(s.idx, -1);
+      } else if (action === 'right' || action === 'ok') {
+        executeSettingsItem(s.idx, 1);
+      }
+      return;
+    }
     if (s.level !== 'root') return;
     if (action === 'up') {
       if (s.idx > 0) { s.idx--; updateFocus(); }
     } else if (action === 'down') {
-      if (s.idx < 3) { s.idx++; updateFocus(); }
+      if (s.idx < 4) { s.idx++; updateFocus(); }
     } else if (action === 'ok') {
       executeSettingsItem(s.idx);
     }
@@ -3678,6 +3907,25 @@
 
     /* Picker open */
     if (p.drawer) {
+      if (p.drawer === 'substyle') {
+        if (action === 'back') {
+          openOsdDrawer('subtitles', p.drawerOpenerIdx);
+        } else if (action === 'up') {
+          if (p.drawerIdx > 0) { p.drawerIdx--; updateFocus(); }
+        } else if (action === 'down') {
+          if (p.drawerIdx < p.drawerItems.length - 1) { p.drawerIdx++; updateFocus(); }
+        } else if (action === 'left' || action === 'right' || action === 'ok') {
+          var stItem = p.drawerItems[p.drawerIdx];
+          if (stItem) {
+            cycleSubStyle(stItem.value, action === 'left' ? -1 : 1);
+            var keep = p.drawerIdx;
+            openOsdDrawer('substyle', p.drawerOpenerIdx);
+            state.player.drawerIdx = keep;
+            updateFocus();
+          }
+        }
+        return;
+      }
       if (action === 'back' || action === 'left') {
         closeOsdDrawer();
       } else if (action === 'up') {
