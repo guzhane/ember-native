@@ -26,7 +26,7 @@ client_id = "YOUR_TRAKT_CLIENT_ID"
 token_path = "~/.config/ember/trakt_token.json"
 
 # [bazarr]
-# url = "http://gont:6767"
+# url = "http://192.168.1.10:6767"
 # api_key = "YOUR_BAZARR_API_KEY"
 # languages = ["en", "tr"]
 
