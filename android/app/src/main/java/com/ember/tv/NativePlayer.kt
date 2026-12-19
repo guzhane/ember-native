@@ -44,6 +44,7 @@ class NativePlayer(
 
     private var hasMedia = false
     private var metadataSent = false
+    private var unsupportedReported = false
     private var released = false
     private var tickerRunning = false
 
@@ -85,6 +86,11 @@ class NativePlayer(
                 .build(),
             /* handleAudioFocus = */ true,
         )
+        // Subtitles are external WebVTT rendered by the page; never let ExoPlayer auto-select
+        // (default/forced) embedded text tracks into the PlayerView underneath the WebView.
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
         exoPlayer.addListener(PlayerListener())
     }
 
@@ -107,6 +113,7 @@ class NativePlayer(
 
         hasMedia = true
         metadataSent = false
+        unsupportedReported = false
         audioTracks = emptyList()
 
         if (startSecs > 0.0) {
@@ -255,7 +262,8 @@ class NativePlayer(
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (!hasMedia || released) return
             when (playbackState) {
-                Player.STATE_BUFFERING -> emitSimple("waiting")
+                // Buffering while paused (seek) must not show the spinner: only `playing` hides it.
+                Player.STATE_BUFFERING -> if (exoPlayer.playWhenReady) emitSimple("waiting")
                 Player.STATE_READY -> if (!metadataSent) {
                     metadataSent = true
                     emit(
@@ -290,10 +298,25 @@ class NativePlayer(
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             // Paused while buffering: isPlaying was already false, so onIsPlayingChanged will not
             // fire; push the new paused flag through a state event.
+            if (playWhenReady && exoPlayer.playbackState == Player.STATE_BUFFERING) emitSimple("waiting")
             emitState()
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            if (!hasMedia || released) return
+            // ExoPlayer silently plays without a track it cannot decode (e.g. DTS-only audio).
+            // Report it as an error so the page falls back to fallback_url (Jellyfin HLS).
+            if (!unsupportedReported && tracks.groups.isNotEmpty()) {
+                val bad = listOf(C.TRACK_TYPE_VIDEO to "video", C.TRACK_TYPE_AUDIO to "audio").firstOrNull { (type, _) ->
+                    tracks.containsType(type) && !tracks.isTypeSupported(type)
+                }
+                if (bad != null) {
+                    unsupportedReported = true
+                    emit(JSONObject().put("type", "error").put("message", "Unsupported ${bad.second} format"))
+                    silentStop()
+                    return
+                }
+            }
             emitTracks(tracks)
         }
 
