@@ -5,10 +5,10 @@ Haiku escalates to Opus after two failed reviews.
 
 | # | Wave | Model | Title | Status |
 |---|---|---|---|---|
-| T1 | 1 | Haiku | Gradle project scaffold | todo |
-| T2 | 1 | Opus | JS video shim + gated frontend hooks | todo |
-| T3 | 2 | Opus | Kotlin host: WebView, bridge, ExoPlayer, keys, lifecycle | todo |
-| T4 | 3 | Haiku | Build script, docs, README | todo |
+| T1 | 1 | Haiku | Gradle project scaffold | done |
+| T2 | 1 | Opus | JS video shim + gated frontend hooks | done |
+| T3 | 2 | Opus | Kotlin host: WebView, bridge, ExoPlayer, keys, lifecycle | done |
+| T4 | 3 | Haiku | Build script, docs, README | done |
 
 ## T1 — Gradle project scaffold (Wave 1, Haiku)
 

@@ -5,7 +5,7 @@
 <h1 align="center">Ember</h1>
 
 <p align="center">
-  A lightweight, native Rust media center built for the <strong>Orange Pi 3 LTS</strong> (Allwinner H6) and a projector — plus a LAN API server and vanilla <strong>LG webOS</strong> TV companion app.
+  A lightweight, native Rust media center built for the <strong>Orange Pi 3 LTS</strong> (Allwinner H6) and a projector — plus a LAN API server and vanilla <strong>LG webOS</strong> and <strong>Android TV</strong> companion apps.
 </p>
 
 <p align="center">
@@ -67,7 +67,7 @@ Measured on an **Orange Pi 3 LTS** (Allwinner H6, 2 GB RAM, Armbian, lean LLVM-f
 
 ## Architecture
 
-Ember is organized as a 10-crate Rust workspace plus a vanilla webOS client:
+Ember is organized as a 10-crate Rust workspace plus vanilla webOS and Android TV clients:
 
 | Crate / Dir | Responsibility |
 |---|---|
@@ -81,7 +81,8 @@ Ember is organized as a 10-crate Rust workspace plus a vanilla webOS client:
 | `crates/ember-splash` | Lightweight DRM boot splash shown before the main app takes over |
 | `crates/ember-app` | Application shell: screen stack, top menu, data mapping, image pipeline; desktop (`winit`) and Pi (`DRM/KMS`) backends |
 | `crates/ember-web` | Pi LAN HTTP API server powering the webOS TV app and LAN browser client |
-| `webos/` | Vanilla HTML/CSS/JS LG webOS TV app (`com.ember.tv`) with custom subtitle overlay |
+| `webos/` | Vanilla HTML/CSS/JS LG webOS TV app (`com.ember.tv`) with custom subtitle overlay; also bundled into the Android TV app |
+| `android/` | Android TV host (`com.ember.tv`): WebView running the shared `webos/` UI over a native Media3 ExoPlayer surface |
 
 ---
 
@@ -132,6 +133,16 @@ tools/pi/install-web.sh --push --enable
 tools/webos/package-ipk.sh --server http://<pi-ip>:8097
 ```
 
+## Android TV
+
+The Android TV app shares the `webos/` UI and plays video through native ExoPlayer. Build a sideloadable APK:
+
+```sh
+tools/android/build-apk.sh --server http://<pi-ip>:8097   # -> build/android/ember-tv-<ver>.apk
+```
+
+See [docs/android-tv.md](./docs/android-tv.md) for toolchain setup, `adb` install, and the remote key map.
+
 ---
 
 ## Engineering Docs
@@ -146,6 +157,7 @@ tools/webos/package-ipk.sh --server http://<pi-ip>:8097
 | [docs/audio-passthrough.md](./docs/audio-passthrough.md) | HDMI audio passthrough notes on mainline Linux 6.18 |
 | [docs/emmc-install.md](./docs/emmc-install.md) | Installing onto the Pi's eMMC with rollback |
 | [docs/webos.md](./docs/webos.md) | `ember-web` LAN API + LG webOS TV app setup and `.ipk` packaging |
+| [docs/android-tv.md](./docs/android-tv.md) | Android TV app: native ExoPlayer playback, APK build and install |
 | [docs/reports/](./docs/reports/) | Soak test CSVs, latency logs, code reviews, and renderer/player reports |
 
 ---
