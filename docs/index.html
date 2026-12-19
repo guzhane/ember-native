@@ -188,57 +188,60 @@
       text-wrap: pretty;
     }
 
-    /* Run bar */
-    .install-wrap {
+    /* Primary actions */
+    .actions-wrap {
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 14px;
     }
 
-    .install-bar {
+    .action-row {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 10px 12px 10px 16px;
-      border: 1px solid var(--line-strong);
-      border-radius: 6px;
-      background-color: var(--bg-alt);
+      gap: 10px;
     }
 
-    .install-cmd {
-      margin: 0;
-      font-size: 13px;
+    .btn-primary,
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 9px 16px;
+      border-radius: 5px;
+      font-family: "Manrope", system-ui, sans-serif;
+      font-size: 14px;
       line-height: 20px;
-      color: var(--ink);
-      overflow-x: auto;
-      white-space: nowrap;
+      font-weight: 500;
+      transition: opacity 200ms var(--ease), border-color 200ms var(--ease), background-color 200ms var(--ease), transform 200ms var(--ease);
     }
 
-    .copy-btn {
-      flex-shrink: 0;
-      padding: 6px 12px;
+    .btn-primary {
       border: 1px solid var(--ink);
-      border-radius: 4px;
       background-color: var(--ink);
       color: var(--bg);
-      font-family: "Manrope", system-ui, sans-serif;
-      font-size: 13px;
-      line-height: 18px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: opacity 200ms var(--ease), transform 200ms var(--ease);
     }
 
-    .copy-btn:hover {
-      opacity: 0.85;
+    .btn-primary:hover {
+      opacity: 0.86;
     }
 
-    .copy-btn:active {
+    .btn-secondary {
+      border: 1px solid var(--line-strong);
+      background-color: var(--bg-alt);
+      color: var(--ink);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--ink);
+    }
+
+    .btn-primary:active,
+    .btn-secondary:active {
       transform: scale(0.98);
     }
 
-    .install-meta {
+    .action-meta {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -248,14 +251,14 @@
       color: var(--ink-3);
     }
 
-    .install-meta a {
+    .action-meta a {
       color: var(--ink);
       font-weight: 500;
       border-bottom: 1px solid var(--line-strong);
       transition: border-color 200ms var(--ease);
     }
 
-    .install-meta a:hover {
+    .action-meta a:hover {
       border-color: var(--ink);
     }
 
@@ -545,15 +548,15 @@
           </p>
         </div>
 
-        <div class="install-wrap">
-          <div class="install-bar">
-            <code class="install-cmd mono" id="install-cmd">cargo run --release -- --sample</code>
-            <button class="copy-btn" type="button" id="copy-btn">Copy</button>
+        <div class="actions-wrap">
+          <div class="action-row">
+            <a class="btn-primary" href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>
+            <a class="btn-secondary" href="https://github.com/guzhane/ember-native/blob/main/SPEC.md" target="_blank" rel="noopener noreferrer">Read spec</a>
           </div>
-          <div class="install-meta">
-            <span>Linux desktop sample · no server needed</span>
-            <a href="https://github.com/guzhane/ember-native/blob/main/SPEC.md" target="_blank" rel="noopener noreferrer">Read spec</a>
+          <div class="action-meta">
+            <span>10 Rust crates · desktop sample included</span>
             <a href="https://github.com/guzhane/ember-native/blob/main/docs/phase0-pi.md" target="_blank" rel="noopener noreferrer">Pi notes</a>
+            <a href="https://github.com/guzhane/ember-native/blob/main/docs/pi-mesa.md" target="_blank" rel="noopener noreferrer">Lean Mesa</a>
             <a href="https://github.com/guzhane/ember-native/blob/main/docs/webos.md" target="_blank" rel="noopener noreferrer">webOS app</a>
           </div>
         </div>
@@ -644,23 +647,6 @@
   </footer>
 
   <script>
-    const copyBtn = document.getElementById('copy-btn');
-    const installCmd = document.getElementById('install-cmd');
-    let resetTimer = null;
-
-    copyBtn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(installCmd.textContent.trim());
-        copyBtn.textContent = 'Copied';
-      } catch {
-        copyBtn.textContent = 'Select text';
-      }
-      clearTimeout(resetTimer);
-      resetTimer = setTimeout(() => {
-        copyBtn.textContent = 'Copy';
-      }, 1800);
-    });
-
     const stageImg = document.getElementById('stage-img');
     const stageLabel = document.getElementById('stage-label');
     const tabs = document.querySelectorAll('.screen-tab');
