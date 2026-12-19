@@ -2315,6 +2315,18 @@ html, body {
   background: transparent;
 }
 
+/* Android TV: native ExoPlayer renders behind a transparent WebView */
+html.ember-native-playing,
+html.ember-native-playing body,
+html.ember-native-playing #stage,
+html.ember-native-playing #player-root {
+  background: transparent;
+}
+
+html.ember-native-playing #video-el {
+  display: none;
+}
+
 .subtitle-overlay {
   position: absolute;
   left: 120px;

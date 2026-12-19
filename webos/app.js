@@ -54,7 +54,7 @@
   var elToast = document.getElementById('toast');
 
   var elPlayerRoot = document.getElementById('player-root');
-  var elVideo = document.getElementById('video-el');
+  var elVideo = (window.EmberPlatform && window.EmberPlatform.createVideo) ? window.EmberPlatform.createVideo(document.getElementById('video-el')) : document.getElementById('video-el');
   var elSubtitleOverlay = document.getElementById('subtitle-overlay');
   var elPlayerSpinner = document.getElementById('player-spinner');
   var elPlayerError = document.getElementById('player-error');
@@ -2212,7 +2212,9 @@
       renderSettings();
       refreshSettingsSystemInfo();
     } else if (idx === 4) {
-      if (window.webOSSystem && typeof window.webOSSystem.platformBack === 'function') {
+      if (window.EmberPlatform && typeof window.EmberPlatform.exit === 'function') {
+        window.EmberPlatform.exit();
+      } else if (window.webOSSystem && typeof window.webOSSystem.platformBack === 'function') {
         window.webOSSystem.platformBack();
       } else {
         window.close();

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Ember" parent="android:Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@color/ember_background</item>
+        <item name="android:colorBackground">@color/ember_background</item>
+        <item name="android:statusBarColor">@color/ember_background</item>
+        <item name="android:navigationBarColor">@color/ember_background</item>
+    </style>
+</resources>
