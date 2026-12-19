@@ -1004,8 +1004,15 @@ impl Shell {
                 let model = SettingsModel {
                     audio: self.audio,
                     info: self.system_info(),
+                    // TODO(P5): the active profile and the profile list from the store.
+                    profile: Default::default(),
+                    profiles: Vec::new(),
                 };
                 self.stack.push(Layer::Settings(Settings::new(model, now)));
+            }
+            // TODO(P5): profile picker, PIN pad and profile-name keyboard layers.
+            Route::Profiles { .. } | Route::PinPad { .. } | Route::ProfileName { .. } => {
+                eprintln!("ember: profile screens are not wired yet");
             }
         }
     }
@@ -1148,6 +1155,18 @@ impl Shell {
             Command::Stop => self.stop_playback(now),
             Command::ZapChannel(item) => self.zap(item, now),
             Command::FindSubtitles => self.find_subtitles(now),
+            // TODO(P5): profiles and Up-next. Not logged with {cmd:?}: SubmitPin carries PINs.
+            Command::SelectProfile(_)
+            | Command::SubmitPin { .. }
+            | Command::CreateProfile { .. }
+            | Command::RenameProfile { .. }
+            | Command::SetProfileColor { .. }
+            | Command::SetAutoplay { .. }
+            | Command::DeleteProfile(_)
+            | Command::PlayNext
+            | Command::CancelUpNext => {
+                eprintln!("ember: profile / up-next commands are not wired yet");
+            }
         }
     }
 

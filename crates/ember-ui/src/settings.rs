@@ -8,6 +8,23 @@
 //! `RestartEmber` are final: the app pops the modal after acting on them. `Command::SetAudioOutput` keeps the
 //! modal open (the check mark has already moved); the app applies it and may call
 //! [`Settings::set_audio`] if the output it ended up with differs.
+//!
+//! Profile (last root row, value = the active profile's name) opens a sub-level built from
+//! [`SettingsModel::profile`]; see [`ProfileRow`]. Its contract:
+//! - Switch profile → `Outcome::Open(Route::Profiles { gate: false })`; on `SelectProfile`
+//!   the app closes the picker and this modal.
+//! - Rename / Add profile → `Outcome::Open(Route::ProfileName { .. })`; on `RenameProfile` /
+//!   `CreateProfile` the app pops the keyboard and calls [`Settings::set_profiles`].
+//! - Colour (Left / Right, or OK = next) → `Command::SetProfileColor`; Autoplay (OK, Left /
+//!   Right) → `Command::SetAutoplay`. Both keep the modal open: the row already shows the
+//!   new value.
+//! - Set / Change / Remove PIN → `Outcome::Open(Route::PinPad { .. })`; after a successful
+//!   `SubmitPin` the app pops the pad and calls `set_profiles` (has_pin changed, so the rows
+//!   change).
+//! - Delete profile (absent for profile 1) → a confirm sub-level ("Delete Sam" / "Cancel");
+//!   confirming returns `Command::DeleteProfile(id)` and the modal returns to the Profile
+//!   level. The app deletes, switches to profile 1 if it was active, and calls
+//!   `set_profiles` (or closes the modal).
 
 use std::time::Instant;
 
@@ -15,8 +32,9 @@ use ember_core::color::tokens as c;
 use ember_core::{Key, Rect, Tween};
 use ember_render::{Align, Renderer, Weight, CANVAS_H, CANVAS_W};
 
+use crate::profiles::{avatar_color, ProfileModel, AVATAR_PALETTE};
 use crate::widgets::style;
-use crate::{AudioOutput, Command, Outcome, Screen};
+use crate::{AudioOutput, Command, Outcome, PinPurpose, Route, Screen};
 
 /// The System Info panel. Strings arrive pre-formatted from the app ("192.168.1.40",
 /// "52 °C", "18.2 GB free of 29.1 GB", "Today 04:12"); empty shows a dash.
@@ -32,6 +50,60 @@ pub struct SystemInfo {
 pub struct SettingsModel {
     pub audio: AudioOutput,
     pub info: SystemInfo,
+    /// The active profile (Settings → Profile acts on it).
+    pub profile: ProfileModel,
+    /// Every profile (the picker and "Add profile"'s next colour come from it).
+    pub profiles: Vec<ProfileModel>,
+}
+
+/// One row of the Profile sub-level; which rows exist depends on the active profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProfileRow {
+    Switch,
+    Rename,
+    Colour,
+    Autoplay,
+    SetPin,
+    ChangePin,
+    RemovePin,
+    Add,
+    Delete,
+}
+
+impl ProfileRow {
+    fn label(self) -> &'static str {
+        match self {
+            ProfileRow::Switch => "Switch profile",
+            ProfileRow::Rename => "Rename",
+            ProfileRow::Colour => "Colour",
+            ProfileRow::Autoplay => "Autoplay next episode",
+            ProfileRow::SetPin => "Set PIN",
+            ProfileRow::ChangePin => "Change PIN",
+            ProfileRow::RemovePin => "Remove PIN",
+            ProfileRow::Add => "Add profile",
+            ProfileRow::Delete => "Delete profile",
+        }
+    }
+}
+
+/// The Profile sub-level for `p`: PIN rows follow `has_pin`, profile 1 has no Delete.
+pub fn profile_rows(p: &ProfileModel) -> Vec<ProfileRow> {
+    let mut rows = vec![
+        ProfileRow::Switch,
+        ProfileRow::Rename,
+        ProfileRow::Colour,
+        ProfileRow::Autoplay,
+    ];
+    if p.has_pin {
+        rows.extend([ProfileRow::ChangePin, ProfileRow::RemovePin]);
+    } else {
+        rows.push(ProfileRow::SetPin);
+    }
+    rows.push(ProfileRow::Add);
+    if p.id != 1 {
+        rows.push(ProfileRow::Delete);
+    }
+    rows
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,14 +112,20 @@ pub enum Level {
     Audio,
     Info,
     Power,
+    Profile,
+    /// "Delete <name>?" confirm under Profile.
+    ConfirmDelete,
 }
 
-const ROOT: [&str; 4] = [
+/// Profile is appended last so the existing rows keep their positions.
+const ROOT: [&str; 5] = [
     "Refresh Library & Catalogue",
     "Audio Output / Passthrough",
     "System Info",
     "Power",
+    "Profile",
 ];
+const ROOT_PROFILE: usize = 4;
 const AUDIO: [(AudioOutput, &str); 3] = [
     (AudioOutput::HdmiAuto, "HDMI Auto"),
     (AudioOutput::Passthrough, "Passthrough"),
@@ -88,6 +166,8 @@ pub struct Settings {
     focus: usize,
     /// Root row to return to when a sub-level closes.
     parent: usize,
+    /// Profile row to return to when the delete confirm closes.
+    profile_parent: usize,
     open: Tween,
 }
 
@@ -100,6 +180,7 @@ impl Settings {
             level: Level::Root,
             focus: 0,
             parent: 0,
+            profile_parent: 0,
             open,
         }
     }
@@ -110,6 +191,35 @@ impl Settings {
 
     pub fn set_info(&mut self, info: SystemInfo) {
         self.model.info = info;
+    }
+
+    /// The app's refresh after a profile change (rename, PIN, add, delete, switch). Focus
+    /// stays on the same kind of row when it still exists; a confirm step closes.
+    pub fn set_profiles(&mut self, active: ProfileModel, profiles: Vec<ProfileModel>) {
+        let row = (self.level == Level::Profile)
+            .then(|| self.profile_rows().get(self.focus).copied())
+            .flatten();
+        self.model.profile = active;
+        self.model.profiles = profiles;
+        if self.level == Level::ConfirmDelete {
+            self.level = Level::Profile;
+            self.focus = self.profile_parent;
+        }
+        if self.level == Level::Profile {
+            let rows = self.profile_rows();
+            self.focus = row
+                .and_then(|r| rows.iter().position(|x| *x == r))
+                .unwrap_or(self.focus)
+                .min(rows.len() - 1);
+        }
+    }
+
+    pub fn profile_rows(&self) -> Vec<ProfileRow> {
+        profile_rows(&self.model.profile)
+    }
+
+    pub fn model(&self) -> &SettingsModel {
+        &self.model
     }
 
     pub fn level(&self) -> Level {
@@ -127,6 +237,8 @@ impl Settings {
             Level::Audio => AUDIO.len(),
             Level::Info => 0,
             Level::Power => POWER.len(),
+            Level::Profile => self.profile_rows().len(),
+            Level::ConfirmDelete => 2,
         }
     }
 
@@ -151,12 +263,75 @@ impl Settings {
         }
     }
 
-    fn title(&self) -> &'static str {
+    fn title(&self) -> String {
         match self.level {
-            Level::Root => "Menu",
-            Level::Audio => "Audio Output",
-            Level::Info => "System Info",
-            Level::Power => "Power",
+            Level::Root => "Menu".into(),
+            Level::Audio => "Audio Output".into(),
+            Level::Info => "System Info".into(),
+            Level::Power => "Power".into(),
+            Level::Profile => format!("Profile · {}", self.model.profile.name),
+            Level::ConfirmDelete => format!("Delete {}?", self.model.profile.name),
+        }
+    }
+
+    fn profile_key(&mut self, key: Key) -> Outcome {
+        let rows = self.profile_rows();
+        let Some(&row) = rows.get(self.focus) else {
+            return Outcome::Consumed;
+        };
+        let p = &mut self.model.profile;
+        let id = p.id;
+        let n = AVATAR_PALETTE.len() as u8;
+        match (row, key) {
+            (ProfileRow::Colour, Key::Left | Key::Right | Key::Ok) => {
+                p.color = if key == Key::Left {
+                    (p.color % n + n - 1) % n
+                } else {
+                    (p.color % n + 1) % n
+                };
+                if let Some(q) = self.model.profiles.iter_mut().find(|q| q.id == id) {
+                    q.color = p.color;
+                }
+                Outcome::Command(Command::SetProfileColor { id, color: p.color })
+            }
+            (ProfileRow::Autoplay, Key::Left | Key::Right | Key::Ok) => {
+                p.autoplay = !p.autoplay;
+                if let Some(q) = self.model.profiles.iter_mut().find(|q| q.id == id) {
+                    q.autoplay = p.autoplay;
+                }
+                Outcome::Command(Command::SetAutoplay { id, on: p.autoplay })
+            }
+            (_, Key::Ok) => {
+                let pin = |purpose| {
+                    Outcome::Open(Route::PinPad {
+                        purpose,
+                        name: p.name.clone(),
+                    })
+                };
+                match row {
+                    ProfileRow::Switch => Outcome::Open(Route::Profiles { gate: false }),
+                    ProfileRow::Rename => Outcome::Open(Route::ProfileName {
+                        profile: Some(id),
+                        text: p.name.clone(),
+                    }),
+                    ProfileRow::SetPin => pin(PinPurpose::Set { profile: id }),
+                    ProfileRow::ChangePin => pin(PinPurpose::Change { profile: id }),
+                    ProfileRow::RemovePin => pin(PinPurpose::Remove { profile: id }),
+                    ProfileRow::Add => Outcome::Open(Route::ProfileName {
+                        profile: None,
+                        text: String::new(),
+                    }),
+                    ProfileRow::Delete => {
+                        self.profile_parent = self.focus;
+                        self.level = Level::ConfirmDelete;
+                        // Cancel first: a stray OK must not delete.
+                        self.focus = 1;
+                        Outcome::Changed
+                    }
+                    ProfileRow::Colour | ProfileRow::Autoplay => Outcome::Consumed,
+                }
+            }
+            _ => Outcome::Consumed,
         }
     }
 
@@ -206,15 +381,19 @@ impl Settings {
 impl Screen for Settings {
     fn key(&mut self, key: Key, _now: Instant) -> Outcome {
         match key {
-            Key::Back | Key::Menu => {
-                if self.level == Level::Root {
-                    Outcome::Back
-                } else {
+            Key::Back | Key::Menu => match self.level {
+                Level::Root => Outcome::Back,
+                Level::ConfirmDelete => {
+                    self.level = Level::Profile;
+                    self.focus = self.profile_parent;
+                    Outcome::Changed
+                }
+                _ => {
                     self.level = Level::Root;
                     self.focus = self.parent;
                     Outcome::Changed
                 }
-            }
+            },
             Key::Up if self.focus > 0 => {
                 self.focus -= 1;
                 Outcome::Changed
@@ -223,11 +402,26 @@ impl Screen for Settings {
                 self.focus += 1;
                 Outcome::Changed
             }
+            Key::Left | Key::Right | Key::Ok if self.level == Level::Profile => {
+                self.profile_key(key)
+            }
             Key::Ok => match (self.level, self.focus) {
                 (Level::Root, 0) => Outcome::Command(Command::RefreshLibrary),
                 (Level::Root, 1) => self.enter(Level::Audio),
                 (Level::Root, 2) => self.enter(Level::Info),
-                (Level::Root, _) => self.enter(Level::Power),
+                (Level::Root, 3) => self.enter(Level::Power),
+                (Level::Root, _) => self.enter(Level::Profile),
+                (Level::Profile, _) => Outcome::Consumed,
+                (Level::ConfirmDelete, 0) => {
+                    self.level = Level::Profile;
+                    self.focus = self.profile_parent;
+                    Outcome::Command(Command::DeleteProfile(self.model.profile.id))
+                }
+                (Level::ConfirmDelete, _) => {
+                    self.level = Level::Profile;
+                    self.focus = self.profile_parent;
+                    Outcome::Changed
+                }
                 (Level::Audio, i) => {
                     let out = AUDIO[i.min(AUDIO.len() - 1)].0;
                     self.model.audio = out;
@@ -257,7 +451,7 @@ impl Screen for Settings {
         let st = style(Weight::SemiBold, 26.0, c::TEXT2);
         r.label(
             Rect::new(card.x + PAD, card.y + 30.0, ROW_W, 36.0),
-            self.title(),
+            &self.title(),
             &st,
             Align::Left,
         );
@@ -268,10 +462,10 @@ impl Screen for Settings {
         match self.level {
             Level::Root => {
                 for (i, label) in ROOT.iter().enumerate() {
-                    let value = if i == 1 {
-                        audio_label(self.model.audio)
-                    } else {
-                        ""
+                    let value = match i {
+                        1 => audio_label(self.model.audio),
+                        ROOT_PROFILE => self.model.profile.name.as_str(),
+                        _ => "",
                     };
                     Self::row(r, at(i), label, value, false, self.focus == i);
                 }
@@ -305,6 +499,45 @@ impl Screen for Settings {
                 for (i, label) in POWER.iter().enumerate() {
                     Self::row(r, at(i), label, "", false, self.focus == i);
                 }
+            }
+            Level::Profile => {
+                let p = &self.model.profile;
+                for (i, row) in self.profile_rows().into_iter().enumerate() {
+                    let focused = self.focus == i;
+                    let rect = at(i);
+                    match row {
+                        ProfileRow::Colour => {
+                            Self::row(r, rect, row.label(), "", false, focused);
+                            // ‹ swatch › on the right: Left / Right cycle.
+                            let sw = Rect::new(rect.right() - 24.0 - 34.0 - 28.0, rect.y + 16.0, 34.0, 34.0);
+                            r.fill(sw, 17.0, avatar_color(p.color));
+                            let ink = if focused { c::INK } else { c::MUTED };
+                            let arrows = style(Weight::Medium, 24.0, ink);
+                            r.label(
+                                Rect::new(sw.x - 32.0, rect.y, 24.0, rect.h),
+                                "‹",
+                                &arrows,
+                                Align::Center,
+                            );
+                            r.label(
+                                Rect::new(sw.right() + 4.0, rect.y, 24.0, rect.h),
+                                "›",
+                                &arrows,
+                                Align::Center,
+                            );
+                        }
+                        ProfileRow::Autoplay => {
+                            let v = if p.autoplay { "On" } else { "Off" };
+                            Self::row(r, rect, row.label(), v, false, focused);
+                        }
+                        _ => Self::row(r, rect, row.label(), "", false, focused),
+                    }
+                }
+            }
+            Level::ConfirmDelete => {
+                let label = format!("Delete {}", self.model.profile.name);
+                Self::row(r, at(0), &label, "", false, self.focus == 0);
+                Self::row(r, at(1), "Cancel", "", false, self.focus == 1);
             }
             Level::Info => {
                 let info = &self.model.info;
@@ -349,11 +582,22 @@ pub fn sample_model() -> SettingsModel {
             disk: "18.2 GB free of 29.1 GB".into(),
             last_sync: "Today 04:12".into(),
         },
+        profile: crate::profiles::sample_profiles()[1].clone(),
+        profiles: crate::profiles::sample_profiles(),
     }
 }
 
 pub fn sample(_art_dir: &str) -> Box<dyn Screen> {
     Box::new(Settings::new(sample_model(), Instant::now()))
+}
+
+/// Settings opened on the Profile sub-level (Sam, with a PIN).
+pub fn sample_profile(_art_dir: &str) -> Box<dyn Screen> {
+    let mut s = Settings::new(sample_model(), Instant::now());
+    s.focus = ROOT_PROFILE;
+    s.enter(Level::Profile);
+    s.focus = 2;
+    Box::new(s)
 }
 
 #[cfg(test)]
@@ -387,7 +631,7 @@ mod tests {
             Outcome::Command(Command::RefreshLibrary)
         );
         assert_eq!(press(&mut s, &[Key::Down; 9]), Outcome::Consumed);
-        assert_eq!(s.focus(), 3);
+        assert_eq!(s.focus(), 4);
         assert_eq!(press(&mut s, &[Key::Back]), Outcome::Back);
     }
 
@@ -440,6 +684,136 @@ mod tests {
             Outcome::Command(Command::RestartEmber)
         );
         assert_eq!(press(&mut s, &[Key::Back, Key::Back]), Outcome::Back);
+    }
+
+    fn with_profile(p: ProfileModel) -> Settings {
+        let mut m = sample_model();
+        m.profile = p;
+        let mut s = Settings::new(m, Instant::now());
+        press(&mut s, &[Key::Down, Key::Down, Key::Down, Key::Down, Key::Ok]);
+        assert_eq!(s.level(), Level::Profile);
+        s
+    }
+
+    fn profile(id: i64, has_pin: bool) -> ProfileModel {
+        ProfileModel {
+            id,
+            name: "Sam".into(),
+            color: 2,
+            has_pin,
+            autoplay: true,
+        }
+    }
+
+    #[test]
+    fn profile_rows_follow_pin_and_default_profile() {
+        use ProfileRow::*;
+        let s = with_profile(profile(2, false));
+        assert_eq!(
+            s.profile_rows(),
+            vec![Switch, Rename, Colour, Autoplay, SetPin, Add, Delete]
+        );
+        let s = with_profile(profile(2, true));
+        assert_eq!(
+            s.profile_rows(),
+            vec![Switch, Rename, Colour, Autoplay, ChangePin, RemovePin, Add, Delete]
+        );
+        let s = with_profile(profile(1, true));
+        assert_eq!(
+            s.profile_rows(),
+            vec![Switch, Rename, Colour, Autoplay, ChangePin, RemovePin, Add],
+            "profile 1 can't be deleted"
+        );
+    }
+
+    #[test]
+    fn profile_actions() {
+        let mut s = with_profile(profile(2, true));
+        assert_eq!(s.focus(), 0);
+        assert_eq!(
+            press(&mut s, &[Key::Ok]),
+            Outcome::Open(Route::Profiles { gate: false })
+        );
+        assert_eq!(press(&mut s, &[Key::Left]), Outcome::Consumed, "plain rows ignore Left");
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Ok]),
+            Outcome::Open(Route::ProfileName {
+                profile: Some(2),
+                text: "Sam".into()
+            })
+        );
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Right]),
+            Outcome::Command(Command::SetProfileColor { id: 2, color: 3 })
+        );
+        assert_eq!(
+            press(&mut s, &[Key::Left, Key::Left, Key::Left, Key::Left]),
+            Outcome::Command(Command::SetProfileColor { id: 2, color: 7 }),
+            "wraps below 0"
+        );
+        assert_eq!(s.model().profile.color, 7);
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Ok]),
+            Outcome::Command(Command::SetAutoplay { id: 2, on: false })
+        );
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Ok]),
+            Outcome::Open(Route::PinPad {
+                purpose: PinPurpose::Change { profile: 2 },
+                name: "Sam".into()
+            })
+        );
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Ok]),
+            Outcome::Open(Route::PinPad {
+                purpose: PinPurpose::Remove { profile: 2 },
+                name: "Sam".into()
+            })
+        );
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Ok]),
+            Outcome::Open(Route::ProfileName {
+                profile: None,
+                text: String::new()
+            })
+        );
+        // Delete: confirm level, Cancel focused first.
+        assert_eq!(press(&mut s, &[Key::Down, Key::Ok]), Outcome::Changed);
+        assert_eq!((s.level(), s.focus()), (Level::ConfirmDelete, 1));
+        assert_eq!(press(&mut s, &[Key::Ok]), Outcome::Changed);
+        assert_eq!((s.level(), s.focus()), (Level::Profile, 7));
+        press(&mut s, &[Key::Ok]);
+        assert_eq!(press(&mut s, &[Key::Back]), Outcome::Changed);
+        assert_eq!((s.level(), s.focus()), (Level::Profile, 7), "Back returns to Profile");
+        press(&mut s, &[Key::Ok]);
+        assert_eq!(
+            press(&mut s, &[Key::Up, Key::Ok]),
+            Outcome::Command(Command::DeleteProfile(2))
+        );
+        assert_eq!(s.level(), Level::Profile);
+        assert_eq!(press(&mut s, &[Key::Back]), Outcome::Changed);
+        assert_eq!((s.level(), s.focus()), (Level::Root, ROOT_PROFILE));
+    }
+
+    #[test]
+    fn set_pin_row_and_refresh() {
+        let mut s = with_profile(profile(2, false));
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Down, Key::Down, Key::Down, Key::Ok]),
+            Outcome::Open(Route::PinPad {
+                purpose: PinPurpose::Set { profile: 2 },
+                name: "Sam".into()
+            })
+        );
+        // The app stored a PIN: Set PIN is gone, focus keeps its position (Change PIN).
+        s.set_profiles(profile(2, true), vec![profile(2, true)]);
+        assert_eq!(s.profile_rows()[s.focus()], ProfileRow::ChangePin);
+        // Deleted while confirming: the confirm closes.
+        press(&mut s, &[Key::Down, Key::Down, Key::Down, Key::Ok]);
+        assert_eq!(s.level(), Level::ConfirmDelete);
+        s.set_profiles(profile(1, false), vec![profile(1, false)]);
+        assert_eq!(s.level(), Level::Profile);
+        assert!(s.focus() < s.profile_rows().len());
     }
 
     #[test]

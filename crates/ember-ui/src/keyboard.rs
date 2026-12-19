@@ -15,6 +15,11 @@
 //!
 //! The app tells the two `Command::Search` meanings apart by the flag it constructed the
 //! keyboard with (a distinct `Command` variant is proposed in the report).
+//!
+//! A third mode, [`Keyboard::profile_name`] (`Route::ProfileName`), names a profile: the
+//! field holds at most 24 characters, typing only edits, and the "Save" key returns
+//! `Command::RenameProfile { id, name }` (or `CreateProfile { name }` for a new profile)
+//! with the trimmed text; an empty name is `Consumed`. The app capitalises, saves and pops.
 
 use std::time::Instant;
 
@@ -30,6 +35,16 @@ const COLS: usize = 10;
 /// Row index of the action row.
 const ACTION_ROW: usize = GRID.len();
 const MAX_LEN: usize = 64;
+/// Profile names (ember-data accepts 1..=24 characters).
+pub const NAME_MAX_LEN: usize = 24;
+
+/// What the Done key does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Search { live: bool },
+    /// `Some(id)` renames, `None` creates.
+    ProfileName(Option<i64>),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Action {
@@ -65,7 +80,7 @@ const GRID_Y: f32 = 388.0;
 pub struct Keyboard {
     title: String,
     text: String,
-    live: bool,
+    mode: Mode,
     row: usize,
     /// Column in grid units; on the action row, any column inside the focused key's span.
     col: usize,
@@ -78,9 +93,32 @@ impl Keyboard {
         Keyboard {
             title: title.to_string(),
             text: text.chars().take(MAX_LEN).collect(),
-            live,
+            mode: Mode::Search { live },
             row: 1,
             col: 0,
+        }
+    }
+
+    /// Name entry for a profile (title "Profile name"): `profile: Some(id)` renames it,
+    /// `None` creates a new one. See the module docs.
+    pub fn profile_name(profile: Option<i64>, text: &str) -> Self {
+        Keyboard {
+            title: "Profile name".to_string(),
+            text: text.chars().take(NAME_MAX_LEN).collect(),
+            mode: Mode::ProfileName(profile),
+            row: 1,
+            col: 0,
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.mode == Mode::Search { live: true }
+    }
+
+    fn max_len(&self) -> usize {
+        match self.mode {
+            Mode::Search { .. } => MAX_LEN,
+            Mode::ProfileName(_) => NAME_MAX_LEN,
         }
     }
 
@@ -104,7 +142,7 @@ impl Keyboard {
     }
 
     fn edited(&self) -> Outcome {
-        if self.live {
+        if self.live() {
             Outcome::Command(Command::Search(self.text.clone()))
         } else {
             Outcome::Changed
@@ -114,7 +152,7 @@ impl Keyboard {
     fn press(&mut self) -> Outcome {
         match self.focused() {
             KeyCap::Char(ch) => {
-                if self.text.chars().count() >= MAX_LEN {
+                if self.text.chars().count() >= self.max_len() {
                     return Outcome::Consumed;
                 }
                 self.text.push(ch);
@@ -123,7 +161,7 @@ impl Keyboard {
             KeyCap::Action(Action::Space) => {
                 if self.text.is_empty()
                     || self.text.ends_with(' ')
-                    || self.text.chars().count() >= MAX_LEN
+                    || self.text.chars().count() >= self.max_len()
                 {
                     return Outcome::Consumed;
                 }
@@ -143,13 +181,20 @@ impl Keyboard {
                 self.text.clear();
                 self.edited()
             }
-            KeyCap::Action(Action::Done) => {
-                if self.live {
-                    Outcome::Back
-                } else {
+            KeyCap::Action(Action::Done) => match self.mode {
+                Mode::Search { live: true } => Outcome::Back,
+                Mode::Search { live: false } => {
                     Outcome::Command(Command::Search(self.text.trim().to_string()))
                 }
-            }
+                Mode::ProfileName(profile) => {
+                    let name = self.text.trim().to_string();
+                    match profile {
+                        _ if name.is_empty() => Outcome::Consumed,
+                        Some(id) => Outcome::Command(Command::RenameProfile { id, name }),
+                        None => Outcome::Command(Command::CreateProfile { name }),
+                    }
+                }
+            },
         }
     }
 
@@ -237,14 +282,17 @@ impl Screen for Keyboard {
         // Text field: a capsule like the mockup's `.search`, search glyph, text and caret.
         let field = Rect::new(GRID_X, FIELD_Y, GRID_W, FIELD_H);
         r.fill(field, FIELD_H / 2.0, c::PILL);
-        let icon_box = Rect::new(field.x + 28.0, field.y, 28.0, field.h);
-        r.image_in(
-            &crate::icon!("search", 28, 28),
-            icon_box,
-            0.0,
-            0.5,
-            c::MUTED,
-        );
+        let naming = matches!(self.mode, Mode::ProfileName(_));
+        if !naming {
+            let icon_box = Rect::new(field.x + 28.0, field.y, 28.0, field.h);
+            r.image_in(
+                &crate::icon!("search", 28, 28),
+                icon_box,
+                0.0,
+                0.5,
+                c::MUTED,
+            );
+        }
         let tx = field.x + 76.0;
         let avail = field.right() - 36.0 - tx;
         let st = style(Weight::Medium, 32.0, c::TEXT);
@@ -252,7 +300,7 @@ impl Screen for Keyboard {
             let ph = style(Weight::Regular, 32.0, c::WATCHED);
             r.label(
                 Rect::new(tx + 8.0, field.y, avail, field.h),
-                "Movies and shows",
+                if naming { "Name" } else { "Movies and shows" },
                 &ph,
                 Align::Left,
             );
@@ -307,7 +355,8 @@ impl Screen for Keyboard {
                 Action::Space => "Space",
                 Action::Delete => "Delete",
                 Action::Clear => "Clear",
-                Action::Done if self.live => "Done",
+                Action::Done if self.live() => "Done",
+                Action::Done if naming => "Save",
                 Action::Done => "Search",
             };
             let st = if on {
@@ -326,6 +375,11 @@ impl Screen for Keyboard {
 
 pub fn sample(_art_dir: &str) -> Box<dyn Screen> {
     Box::new(Keyboard::new("Search Trex", "the od", false))
+}
+
+/// Profile-name mode, renaming profile 2.
+pub fn sample_profile_name(_art_dir: &str) -> Box<dyn Screen> {
+    Box::new(Keyboard::profile_name(Some(2), "sam"))
 }
 
 #[cfg(test)]
@@ -429,6 +483,37 @@ mod tests {
         k.col = 9;
         press(&mut k, &[Key::Left, Key::Up]);
         assert_eq!(k.focused(), KeyCap::Char('-'));
+    }
+
+    #[test]
+    fn profile_name_mode() {
+        let mut k = Keyboard::profile_name(Some(3), "sam");
+        assert_eq!(k.title, "Profile name");
+        assert_eq!(press(&mut k, &[Key::Ok]), Outcome::Changed, "typing only edits");
+        assert_eq!(k.text(), "sama");
+        press(&mut k, &[Key::Down, Key::Down, Key::Down, Key::Right, Key::Right, Key::Right]);
+        assert_eq!(k.focused(), KeyCap::Action(Action::Done));
+        assert_eq!(
+            press(&mut k, &[Key::Ok]),
+            Outcome::Command(Command::RenameProfile { id: 3, name: "sama".into() })
+        );
+        let mut k = Keyboard::profile_name(None, "  ");
+        k.row = ACTION_ROW;
+        k.col = 8;
+        assert_eq!(press(&mut k, &[Key::Ok]), Outcome::Consumed, "empty name");
+        k.row = 1;
+        k.col = 0;
+        press(&mut k, &[Key::Ok]);
+        k.row = ACTION_ROW;
+        k.col = 8;
+        assert_eq!(
+            press(&mut k, &[Key::Ok]),
+            Outcome::Command(Command::CreateProfile { name: "a".into() })
+        );
+        let mut k = Keyboard::profile_name(None, &"x".repeat(30));
+        assert_eq!(k.text().len(), NAME_MAX_LEN);
+        assert_eq!(press(&mut k, &[Key::Ok]), Outcome::Consumed, "capped at 24");
+        assert_eq!(press(&mut k, &[Key::Back]), Outcome::Back);
     }
 
     #[test]

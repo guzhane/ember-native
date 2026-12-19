@@ -419,3 +419,94 @@ fn subtitle_notice_redraws_while_hidden() {
     assert!(osd.update(|s| s.subtitle_notice.clear()));
     assert!(!osd.update(|s| s.position += 1.0));
 }
+
+// ---- Up-next card -------------------------------------------------------------------
+
+fn card(countdown: u8) -> Option<UpNextModel> {
+    Some(UpNextModel {
+        title: "The Fog Comes In".into(),
+        label: "S1 · E8".into(),
+        thumb: String::new(),
+        countdown: Some(countdown),
+    })
+}
+
+#[test]
+fn up_next_owns_arrows_ok_back() {
+    let t0 = Instant::now();
+    let mut osd = Osd::new(sample_state(), t0);
+    assert_eq!(osd.up_next_focus(), None);
+    assert!(osd.update(|s| s.up_next = card(10)), "appearing redraws while hidden");
+    assert_eq!(osd.up_next_focus(), Some(UpNextButton::PlayNow));
+    assert_eq!(osd.key(Key::Left, t0), Outcome::Consumed);
+    assert_eq!(osd.key(Key::Right, t0), Outcome::Changed);
+    assert_eq!(osd.up_next_focus(), Some(UpNextButton::Cancel));
+    assert!(!osd.visible(), "arrows don't bring the OSD up");
+    assert_eq!(cmd(osd.key(Key::Ok, t0)), Command::CancelUpNext);
+    assert_eq!(osd.key(Key::Left, t0), Outcome::Changed);
+    assert_eq!(cmd(osd.key(Key::Ok, t0)), Command::PlayNext);
+    assert_eq!(cmd(osd.key(Key::Back, t0)), Command::CancelUpNext, "Back = Cancel, not Stop");
+    // Transport keys still reach the player; pausing doesn't take the remote from the card.
+    assert_eq!(cmd(osd.key(Key::PlayPause, t0)), Command::TogglePause);
+    assert!(osd.state().paused);
+    assert!(!osd.visible());
+    assert_eq!(cmd(osd.key(Key::Back, t0)), Command::CancelUpNext);
+    assert_eq!(cmd(osd.key(Key::PlayPause, t0)), Command::TogglePause);
+    assert_eq!(cmd(osd.key(Key::Stop, t0)), Command::Stop);
+    assert_eq!(osd.key(Key::Home, t0), Outcome::Ignored);
+}
+
+#[test]
+fn up_next_countdown_redraws_and_osd_can_still_seek() {
+    let t0 = Instant::now();
+    let mut osd = Osd::new(sample_state(), t0);
+    osd.update(|s| s.up_next = card(10));
+    assert!(osd.update(|s| s.up_next = card(9)), "countdown tick redraws");
+    assert!(!osd.update(|s| s.up_next = card(9)));
+    // Up brings the OSD (bar) up; then Left/Right seek, Back hides it, the card owns keys again.
+    assert_eq!(osd.key(Key::Up, t0), Outcome::Changed);
+    assert!(osd.visible());
+    assert_eq!(osd.focus(), Focus::Bar);
+    assert_eq!(cmd(osd.key(Key::Left, t0)), Command::SeekRelative(-10.0));
+    assert_eq!(osd.key(Key::Back, t0), Outcome::Changed);
+    assert!(!osd.visible());
+    assert_eq!(cmd(osd.key(Key::Back, t0)), Command::CancelUpNext);
+    assert!(osd.update(|s| s.up_next = None));
+    assert_eq!(osd.up_next_focus(), None);
+    assert_eq!(cmd(osd.key(Key::Back, t0)), Command::Stop, "no card: Back stops again");
+}
+
+#[test]
+fn up_next_hides_osd_and_refocuses_on_reappear() {
+    let (mut osd, t0) = shown();
+    osd.key(Key::Right, t0);
+    osd.key(Key::Right, t0);
+    osd.key(Key::Ok, t0); // Audio picker
+    assert!(osd.picker().is_some());
+    osd.update(|s| s.up_next = card(10));
+    assert!(!osd.visible(), "the OSD hides when the card appears");
+    assert!(osd.picker().is_none());
+    assert_eq!(osd.next_deadline(t0), Some(t0), "fades start at the next tick");
+    // Raised again before that tick: the tick must not fade it out.
+    let mut raced = Osd::new(sample_state(), t0);
+    raced.update(|s| s.up_next = card(10));
+    raced.key(Key::Up, t0);
+    raced.tick(ms(t0, 16));
+    assert!(raced.visible());
+    assert!(!raced.animating(ms(t0, 400)));
+    let raced_shows = raced.fade.get(ms(t0, 400));
+    assert_eq!(raced_shows, 1.0, "the raised OSD stays drawn");
+    let t1 = ms(t0, 16);
+    assert!(osd.tick(t1));
+    assert!(osd.animating(t1));
+    assert!(!osd.animating(ms(t0, 400)));
+    osd.key(Key::Right, t1);
+    assert_eq!(osd.up_next_focus(), Some(UpNextButton::Cancel));
+    // Updates while shown keep the focus.
+    osd.update(|s| s.up_next = card(9));
+    assert_eq!(osd.up_next_focus(), Some(UpNextButton::Cancel));
+    // Seeked back out of the window, then the card appears again: Play now is focused.
+    osd.update(|s| s.up_next = None);
+    osd.update(|s| s.up_next = card(10));
+    assert_eq!(osd.up_next_focus(), Some(UpNextButton::PlayNow));
+}

@@ -16,6 +16,9 @@
 //! TV), where Left / Right seek ±10 s, escalating to ±30 s on quick repeats. PlayPause and
 //! Stop work everywhere. The OSD hides itself after 5 s without input, except while paused
 //! or while a picker is open.
+//!
+//! The Up-next card ([`upnext`]) is part of this screen: see that module for its key
+//! ownership and the app's side of the countdown.
 
 use std::time::{Duration, Instant};
 
@@ -28,6 +31,9 @@ use crate::{Command, ItemRef, Kind, Outcome, Screen, Source};
 
 #[cfg(test)]
 mod tests;
+pub mod upnext;
+
+pub use upnext::{UpNextButton, UpNextModel};
 
 /// An OSD icon from `src/osd/icons/osd_<name>.png` (48 px white, drawn at 24 px).
 macro_rules! osd_icon {
@@ -105,6 +111,8 @@ pub struct PlaybackState {
     pub finding_subtitles: bool,
     /// Short status line from the last subtitle search, shown as a pill until the app clears it.
     pub subtitle_notice: String,
+    /// The Up-next card; `Some` while it shows (see [`upnext`]).
+    pub up_next: Option<UpNextModel>,
 }
 
 // ---- labels (pure, unit-tested) -----------------------------------------------------
@@ -399,6 +407,7 @@ pub struct Osd {
     /// Set when the player resumes through `update` (no clock there); `tick` restarts
     /// the idle timer.
     restart_idle: bool,
+    card: upnext::Card,
 }
 
 impl Osd {
@@ -417,6 +426,7 @@ impl Osd {
             seek: None,
             last_input: now,
             restart_idle: false,
+            card: upnext::Card::new(now),
         };
         osd.refresh();
         osd
@@ -435,7 +445,9 @@ impl Osd {
     /// updates only when a time label or a bar pixel moves.
     pub fn update(&mut self, f: impl FnOnce(&mut PlaybackState)) -> bool {
         let was_paused = self.st.paused;
+        let up_next_before = self.st.up_next.clone();
         f(&mut self.st);
+        self.up_next_changed(&up_next_before);
         if was_paused && !self.st.paused {
             // Resumed elsewhere: the idle timer restarts at the next tick.
             self.restart_idle = true;
@@ -469,7 +481,9 @@ impl Osd {
         };
         // The notice pill is drawn even while the OSD is hidden, so its changes always redraw.
         let notice_changed = self.d.subtitle_notice != before.subtitle_notice;
-        (self.visible || self.fade.target() > 0.0 || notice_changed) && changed
+        // So is the Up-next card (its countdown ticks while the OSD is hidden).
+        let card_changed = self.st.up_next != up_next_before;
+        ((self.visible || self.fade.target() > 0.0 || notice_changed) && changed) || card_changed
     }
 
     /// Replace the whole view model (a new item started). Same return as [`Osd::update`].
@@ -1207,14 +1221,20 @@ impl Screen for Osd {
         match key {
             Key::Stop => return Outcome::Command(Command::Stop),
             Key::PlayPause => {
-                // Pausing brings the panel up (it stays while paused, like the skin's seek bar).
-                if !self.st.paused {
+                // Pausing brings the panel up (it stays while paused, like the skin's seek bar),
+                // except under the Up-next card, which keeps the remote.
+                if !self.st.paused && self.st.up_next.is_none() {
                     self.show(now);
                 }
                 return self.toggle_pause();
             }
             Key::Home | Key::Menu => return Outcome::Ignored,
             _ => {}
+        }
+        if self.card_owns_keys()
+            && matches!(key, Key::Left | Key::Right | Key::Ok | Key::Back)
+        {
+            return self.up_next_key(key);
         }
         if !self.visible {
             return match key {
@@ -1264,7 +1284,7 @@ impl Screen for Osd {
     }
 
     fn tick(&mut self, now: Instant) -> bool {
-        let mut changed = false;
+        let mut changed = self.up_next_tick(now);
         if std::mem::take(&mut self.restart_idle) {
             self.last_input = now;
         }
@@ -1286,12 +1306,13 @@ impl Screen for Osd {
 
     fn animating(&self, now: Instant) -> bool {
         self.fade.active(now)
+            || self.card.fade.active(now)
             || (self.visible && self.focus_anim.active(now))
             || self.picker.as_ref().is_some_and(|p| p.anim.active(now))
     }
 
     fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        if self.restart_idle && self.visible {
+        if (self.restart_idle && self.visible) || self.card.pending {
             return Some(now);
         }
         let seek = self.seek.as_ref().map(|s| s.last + SEEK_HOLD);
@@ -1303,6 +1324,17 @@ impl Screen for Osd {
 
     fn draw(&self, r: &mut Renderer, now: Instant) {
         self.draw_notice(r);
+        self.draw_osd(r, now);
+        self.draw_up_next(r, now);
+    }
+
+    fn transparent(&self) -> bool {
+        true
+    }
+}
+
+impl Osd {
+    fn draw_osd(&self, r: &mut Renderer, now: Instant) {
         let a = self.fade.get(now);
         if a <= 0.0 {
             return;
@@ -1340,10 +1372,6 @@ impl Screen for Osd {
         self.draw_buttons(r, now);
         r.set_offset(0.0, 0.0);
         r.set_opacity(1.0);
-    }
-
-    fn transparent(&self) -> bool {
-        true
     }
 }
 

@@ -21,6 +21,8 @@ pub mod jellyfin;
 pub mod keyboard;
 pub mod live;
 pub mod osd;
+pub mod pinpad;
+pub mod profiles;
 pub mod settings;
 pub mod trex;
 
@@ -79,6 +81,42 @@ pub enum Route {
     /// The on-screen keyboard, seeded with the current query; returns via `Command::Search`.
     Keyboard { title: String, text: String },
     Settings,
+    /// The full-screen "Who's watching?" picker ([`profiles::ProfilePicker`]). `gate: true`
+    /// is the startup gate (Back, Home and Menu do nothing until a profile is chosen);
+    /// `gate: false` is Settings → Profile → Switch profile (Back closes it).
+    Profiles { gate: bool },
+    /// The PIN pad ([`pinpad::PinPad`]) for one purpose; `name` is the profile's display name
+    /// for the "Enter PIN for Sam" title. Replies arrive as `Command::SubmitPin`.
+    PinPad { purpose: PinPurpose, name: String },
+    /// The on-screen keyboard in profile-name mode (`Keyboard::profile_name`), seeded with
+    /// `text`. `profile: Some(id)` renames that profile (Done → `Command::RenameProfile`),
+    /// `None` names a new one (Done → `Command::CreateProfile`).
+    ProfileName { profile: Option<i64>, text: String },
+}
+
+/// What a PIN pad is collecting. Every variant carries the profile id it is about.
+/// See [`pinpad`] for the stages each purpose walks through and the app's replies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum PinPurpose {
+    /// Picker → a profile with a PIN: enter it once.
+    Unlock { profile: i64 },
+    /// Settings → Set PIN (profile has none): new PIN, then confirm.
+    Set { profile: i64 },
+    /// Settings → Change PIN: current PIN, new PIN, confirm.
+    Change { profile: i64 },
+    /// Settings → Remove PIN: current PIN only.
+    Remove { profile: i64 },
+}
+
+impl PinPurpose {
+    pub fn profile(self) -> i64 {
+        match self {
+            PinPurpose::Unlock { profile }
+            | PinPurpose::Set { profile }
+            | PinPurpose::Change { profile }
+            | PinPurpose::Remove { profile } => profile,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -112,6 +150,46 @@ pub enum Command {
     /// Subtitles picker → "Find subtitles": ask Bazarr for subtitles of the playing item.
     FindSubtitles,
     ZapChannel(ItemRef),
+    // Profiles (profiles.rs, pinpad.rs, Settings → Profile)
+    /// Make this profile active (picker OK on a profile without a PIN). The app persists it
+    /// (`meta.active_profile`), closes the picker (and Settings), drops cached rows and
+    /// reloads Home.
+    SelectProfile(i64),
+    /// A finished PIN pad entry; the app verifies / stores it and replies (see [`pinpad`]):
+    /// - `Unlock`: `current` = the entered PIN, `new` = None. Right → close pad + picker,
+    ///   select the profile; wrong → `PinPad::reject("Wrong PIN")`.
+    /// - `Set`: `current` = None, `new` = the confirmed PIN → store it, close the pad.
+    /// - `Change`: `current` + `new` (confirmed). Wrong current → `reject`; else store, close.
+    /// - `Remove`: `current` only. Wrong → `reject`; else clear the PIN, close.
+    ///
+    /// Never log this command with `{:?}`: it carries PINs.
+    SubmitPin {
+        purpose: PinPurpose,
+        current: Option<String>,
+        new: Option<String>,
+    },
+    /// Name from the profile-name keyboard (trimmed, non-empty; the app capitalises the first
+    /// letter). The app creates the profile with the next palette colour, closes the
+    /// keyboard and refreshes Settings (`Settings::set_profiles`).
+    CreateProfile { name: String },
+    /// As `CreateProfile`, for an existing profile.
+    RenameProfile { id: i64, name: String },
+    /// Settings → Profile → Colour moved (Left / Right / OK); `color` is a palette index
+    /// 0..8. Settings stays open (it already shows the new swatch).
+    SetProfileColor { id: i64, color: u8 },
+    /// Settings → Profile → Autoplay next episode toggled. Settings stays open.
+    SetAutoplay { id: i64, on: bool },
+    /// Settings → Profile → Delete profile → confirmed. Never sent for profile 1. Deleting
+    /// the active profile switches to profile 1; Settings is refreshed or closed by the app.
+    DeleteProfile(i64),
+    // Up-next card (osd/upnext.rs)
+    /// The card's "Play now": stop (records progress), mark the episode finished, play the
+    /// next one — what the app also does itself when its countdown reaches 0. The app clears
+    /// `PlaybackState::up_next` when it acts.
+    PlayNext,
+    /// "Cancel" / Back on the card: the app clears `up_next` and does not show the card again
+    /// for this episode.
+    CancelUpNext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
