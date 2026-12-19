@@ -22,7 +22,7 @@ use ember_data::clients::opensubtitles::OpenSubtitles;
 use ember_data::clients::xtream::{StreamKind, Xtream};
 use ember_data::config::Config;
 use ember_data::model::ProfileId;
-use ember_data::store::Store;
+use ember_data::store::{ProfileError, Store, PROFILE_COLORS};
 use ember_data::sync::{Change, PlaybackEvent, SyncHandle};
 use ember_player::{EndReason, Event, LoadRequest, Profile};
 use ember_render::Renderer;
@@ -31,17 +31,22 @@ use ember_ui::info::InfoScreen;
 use ember_ui::jellyfin::JellyfinScreen;
 use ember_ui::keyboard::Keyboard;
 use ember_ui::live::{Channel as LiveChannel, LiveGroup, LiveTv};
-use ember_ui::osd::{Osd, PlaybackState};
+use ember_ui::osd::{Osd, PlaybackState, UpNextModel};
+use ember_ui::pinpad::PinPad;
+use ember_ui::profiles::{ProfileModel, ProfilePicker};
 use ember_ui::settings::{Settings, SettingsModel};
 use ember_ui::trex::{ResultsRequest, TrexScreen};
 use ember_ui::widgets::{self, Page, NAV_GEAR};
-use ember_ui::{AudioOutput, Command, ItemRef, Kind, Outcome, PlayRequest, Route, Screen, Source};
+use ember_ui::{
+    AudioOutput, Command, ItemRef, Kind, Outcome, PinPurpose, PlayRequest, Route, Screen, Source,
+};
 
 use crate::app::App;
 use crate::art::Art;
 use crate::gl::ProcFn;
 use crate::idle::{DisplayPower, Idle, LogOnly};
 use crate::playback::{self, Session, Start, What};
+use crate::upnext::{Step, UpNextClock};
 use crate::{draw, map, sample, system};
 
 /// Wakes the event loop from any thread.
@@ -151,6 +156,8 @@ enum Layer {
     Keyboard(Keyboard),
     Settings(Settings),
     Osd(Box<Osd>),
+    Profiles(ProfilePicker),
+    PinPad(PinPad),
 }
 
 impl Layer {
@@ -161,6 +168,8 @@ impl Layer {
             Layer::Keyboard(s) => s,
             Layer::Settings(s) => s,
             Layer::Osd(s) => s.as_ref(),
+            Layer::Profiles(s) => s,
+            Layer::PinPad(s) => s,
         }
     }
 
@@ -171,6 +180,8 @@ impl Layer {
             Layer::Keyboard(s) => s,
             Layer::Settings(s) => s,
             Layer::Osd(s) => s.as_mut(),
+            Layer::Profiles(s) => s,
+            Layer::PinPad(s) => s,
         }
     }
 
@@ -259,6 +270,89 @@ pub struct Shell {
     search_stale: bool,
     /// When the OSD's subtitle notice (a Bazarr result) clears.
     subtitle_notice_until: Option<Instant>,
+    /// Whose watch history and My List every store call reads and writes
+    /// (`meta.active_profile`).
+    active_profile: ProfileId,
+    /// `--sample` (no store): an in-memory store for the profiles only, so the picker, the
+    /// PIN pad and Settings → Profile work on the mockup library too.
+    sample_store: Option<Store>,
+    /// The playing episode's next episode and the Up-next card's timing.
+    up_next: Option<UpNext>,
+    /// Up-next advances started (tests).
+    advances: u32,
+}
+
+/// Autoplay of the next episode for the playing one (spec §3).
+struct UpNext {
+    next: ember_data::model::NextEpisode,
+    /// Thumb URL or path (resolved through `Art` when the card shows).
+    thumb: String,
+    clock: UpNextClock,
+}
+
+impl UpNext {
+    fn model(&self, thumb: String, countdown: u8) -> UpNextModel {
+        let n = &self.next;
+        UpNextModel {
+            title: if n.title.is_empty() {
+                n.show_title.clone()
+            } else {
+                n.title.clone()
+            },
+            label: format!("S{} · E{}", n.season, n.episode),
+            thumb,
+            countdown: Some(countdown),
+        }
+    }
+}
+
+/// An end of playback moves on to the next episode only for a real EOF while the Up-next
+/// card shows (not cancelled). An error end, or an EOF the card never showed for (a dropped
+/// stream reporting EOF early), behaves as before.
+fn advances_at_end(eof: bool, up_next: Option<&UpNext>) -> bool {
+    eof && up_next.is_some_and(|u| u.clock.on_eof())
+}
+
+fn profile_model(p: &ember_data::model::Profile) -> ProfileModel {
+    ProfileModel {
+        id: p.id.0,
+        name: p.name.clone(),
+        color: p.color,
+        has_pin: p.has_pin,
+        autoplay: p.autoplay,
+    }
+}
+
+/// The remembered profile (`meta.active_profile`), or profile 1 when it is unset or gone.
+fn saved_profile(store: &Store) -> ProfileId {
+    let id = store
+        .meta("active_profile")
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse().ok())
+        .map(ProfileId);
+    match id {
+        Some(id) if matches!(store.profile(id), Ok(Some(_))) => id,
+        _ => ProfileId::DEFAULT,
+    }
+}
+
+/// The keyboard's lowercase grid: the first letter of a profile name in uppercase.
+fn capitalise(name: &str) -> String {
+    let name = name.trim();
+    let mut cs = name.chars();
+    match cs.next() {
+        Some(c) => c.to_uppercase().chain(cs).collect(),
+        None => String::new(),
+    }
+}
+
+/// A new profile's colour: the first palette colour no profile uses yet.
+fn next_color(profiles: &[ProfileModel]) -> u8 {
+    let n = PROFILE_COLORS.len() as u8;
+    (0..n)
+        .find(|c| !profiles.iter().any(|p| p.color % n == *c))
+        .unwrap_or((profiles.len() % n as usize) as u8)
 }
 
 fn minute_now() -> u64 {
@@ -307,8 +401,12 @@ fn scrub(text: impl std::fmt::Display) -> String {
 impl Shell {
     /// Opens the store (unless `--sample`, or nothing is configured) and builds every page
     /// from it. No threads start here: the DRM backend must block signals first.
-    pub fn new(mut opts: Options, now: Instant) -> Shell {
+    pub fn new(opts: Options, now: Instant) -> Shell {
         let data = if opts.sample { None } else { open_data() };
+        Shell::with_data(opts, data, now)
+    }
+
+    fn with_data(mut opts: Options, data: Option<Data>, now: Instant) -> Shell {
         if let Some(d) = &data {
             let _ = SECRETS.set(d.cfg.secrets().into_iter().map(String::from).collect());
         }
@@ -401,13 +499,42 @@ impl Shell {
             latency: Vec::new(),
             search_stale: true,
             subtitle_notice_until: None,
+            active_profile: ProfileId::DEFAULT,
+            sample_store: None,
+            up_next: None,
+            advances: 0,
             loading: opts
                 .loading
                 .then(|| crate::boot::Loading::new(opts.loading_hold)),
             opts,
         };
+        if shell.data.is_none() {
+            shell.sample_store = Store::open_in_memory()
+                .map_err(|e| eprintln!("ember: sample profiles: {e}"))
+                .ok();
+        }
+        if let Some(st) = shell.store() {
+            shell.active_profile = saved_profile(st);
+        }
         shell.remap_all(now);
+        shell.startup_gate(now);
         shell
+    }
+
+    /// "Who's watching?" over Home before anything else, when there is a choice to make or
+    /// a PIN to enter (more than one profile, or the only one has a PIN). `--keys` then go
+    /// to the picker; with a single profile without a PIN nothing changes.
+    fn startup_gate(&mut self, now: Instant) {
+        let list = self.profile_models();
+        if list.len() > 1 || list.first().is_some_and(|p| p.has_pin) {
+            eprintln!("ember: {} profiles: who's watching?", list.len());
+            self.stack.push(Layer::Profiles(ProfilePicker::new(
+                list,
+                self.active_profile.0,
+                true,
+                now,
+            )));
+        }
     }
 
     /// Start the helper threads (art downloads, sync, sounds, remotes), apply `--keys` and
@@ -480,6 +607,7 @@ impl Shell {
     /// Stop playback and the helper threads (sync waits for its current request).
     pub fn shutdown(&mut self) {
         self.session = None;
+        self.up_next = None;
         #[cfg(target_os = "linux")]
         {
             self.input = None;
@@ -582,6 +710,8 @@ impl Shell {
             Some(Layer::LiveGroup { .. }) => "livegroup".into(),
             Some(Layer::Keyboard(_)) => "keyboard".into(),
             Some(Layer::Settings(_)) => "settings".into(),
+            Some(Layer::Profiles(_)) => "profiles".into(),
+            Some(Layer::PinPad(_)) => "pinpad".into(),
             Some(Layer::Osd(o)) => {
                 let button = match o.focus() {
                     ember_ui::osd::Focus::Button(i) => {
@@ -1001,18 +1131,27 @@ impl Shell {
                 if self.stack.iter().any(|l| matches!(l, Layer::Settings(_))) {
                     return;
                 }
+                let profiles = self.profile_models();
                 let model = SettingsModel {
                     audio: self.audio,
                     info: self.system_info(),
-                    // TODO(P5): the active profile and the profile list from the store.
-                    profile: Default::default(),
-                    profiles: Vec::new(),
+                    profile: self.active_model(&profiles),
+                    profiles,
                 };
                 self.stack.push(Layer::Settings(Settings::new(model, now)));
             }
-            // TODO(P5): profile picker, PIN pad and profile-name keyboard layers.
-            Route::Profiles { .. } | Route::PinPad { .. } | Route::ProfileName { .. } => {
-                eprintln!("ember: profile screens are not wired yet");
+            Route::Profiles { gate } => {
+                let list = self.profile_models();
+                let picker = ProfilePicker::new(list, self.active_profile.0, gate, now);
+                self.stack.push(Layer::Profiles(picker));
+            }
+            Route::PinPad { purpose, name } => {
+                self.stack
+                    .push(Layer::PinPad(PinPad::new(purpose, &name, now)));
+            }
+            Route::ProfileName { profile, text } => {
+                self.stack
+                    .push(Layer::Keyboard(Keyboard::profile_name(profile, &text)));
             }
         }
     }
@@ -1033,7 +1172,7 @@ impl Shell {
 
     fn info_screen(&mut self, item: &ItemRef, now: Instant) -> Option<InfoScreen> {
         let view = match &self.data {
-            Some(d) => match map::info(&d.store, item, &mut self.art) {
+            Some(d) => match map::info(&d.store, self.active_profile, item, &mut self.art) {
                 Ok(Some((view, stale))) => {
                     if stale {
                         if let (Some(s), Some(r)) = (&d.sync, map::data_ref(item)) {
@@ -1099,9 +1238,9 @@ impl Shell {
             Command::SetMyList { item, on } => {
                 self.home_stale = true;
                 if let (Some(d), Some(r)) = (self.data.as_mut(), map::data_ref(&item)) {
-                    match d.store.toggle_my_list(ProfileId::DEFAULT, &r) {
+                    match d.store.toggle_my_list(self.active_profile, &r) {
                         Ok(state) if state != on => {
-                            let _ = d.store.toggle_my_list(ProfileId::DEFAULT, &r);
+                            let _ = d.store.toggle_my_list(self.active_profile, &r);
                         }
                         Ok(_) => {}
                         Err(e) => eprintln!("ember: my list: {}", scrub(&e)),
@@ -1155,18 +1294,253 @@ impl Shell {
             Command::Stop => self.stop_playback(now),
             Command::ZapChannel(item) => self.zap(item, now),
             Command::FindSubtitles => self.find_subtitles(now),
-            // TODO(P5): profiles and Up-next. Not logged with {cmd:?}: SubmitPin carries PINs.
-            Command::SelectProfile(_)
-            | Command::SubmitPin { .. }
-            | Command::CreateProfile { .. }
-            | Command::RenameProfile { .. }
-            | Command::SetProfileColor { .. }
-            | Command::SetAutoplay { .. }
-            | Command::DeleteProfile(_)
-            | Command::PlayNext
-            | Command::CancelUpNext => {
-                eprintln!("ember: profile / up-next commands are not wired yet");
+            // Never logged with {cmd:?}: SubmitPin carries PINs.
+            Command::SelectProfile(id) => self.select_profile(ProfileId(id), now),
+            Command::SubmitPin {
+                purpose,
+                current,
+                new,
+            } => self.submit_pin(purpose, current.as_deref(), new.as_deref(), now),
+            Command::CreateProfile { name } => self.save_profile_name(None, &name),
+            Command::RenameProfile { id, name } => {
+                self.save_profile_name(Some(ProfileId(id)), &name)
             }
+            Command::SetProfileColor { id, color } => {
+                if let Some(st) = self.store_mut() {
+                    if let Err(e) = st.set_profile_color(ProfileId(id), color) {
+                        eprintln!("ember: profile colour: {}", scrub(&e));
+                    }
+                }
+            }
+            Command::SetAutoplay { id, on } => {
+                if let Some(st) = self.store_mut() {
+                    if let Err(e) = st.set_profile_autoplay(ProfileId(id), on) {
+                        eprintln!("ember: profile autoplay: {}", scrub(&e));
+                    }
+                }
+            }
+            Command::DeleteProfile(id) => self.delete_profile(ProfileId(id), now),
+            Command::PlayNext => self.play_next(now),
+            Command::CancelUpNext => {
+                if let Some(u) = self.up_next.as_mut() {
+                    u.clock.cancel();
+                }
+                if let Some(o) = self.osd_mut() {
+                    o.update(|st| st.up_next = None);
+                }
+            }
+        }
+    }
+
+    // ---- profiles ---------------------------------------------------------------------
+
+    /// The data store, or `--sample`'s in-memory profiles store.
+    fn store(&self) -> Option<&Store> {
+        match &self.data {
+            Some(d) => Some(&d.store),
+            None => self.sample_store.as_ref(),
+        }
+    }
+
+    fn store_mut(&mut self) -> Option<&mut Store> {
+        match &mut self.data {
+            Some(d) => Some(&mut d.store),
+            None => self.sample_store.as_mut(),
+        }
+    }
+
+    /// Every profile, in picker order (profile 1 alone when there is no store).
+    fn profile_models(&self) -> Vec<ProfileModel> {
+        let list = match self.store().map(|st| st.profiles()) {
+            Some(Ok(l)) => l.iter().map(profile_model).collect(),
+            Some(Err(e)) => {
+                eprintln!("ember: profiles: {}", scrub(&e));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        if list.is_empty() {
+            vec![ProfileModel::default()]
+        } else {
+            list
+        }
+    }
+
+    fn active_model(&self, list: &[ProfileModel]) -> ProfileModel {
+        list.iter()
+            .find(|p| p.id == self.active_profile.0)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Settings and an open picker show the store's profiles again (after a rename, a PIN,
+    /// a new profile, a delete).
+    fn refresh_profiles(&mut self) {
+        let list = self.profile_models();
+        let active = self.active_model(&list);
+        for l in &mut self.stack {
+            match l {
+                Layer::Settings(s) => s.set_profiles(active.clone(), list.clone()),
+                Layer::Profiles(p) => p.set_profiles(list.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    /// The picker's OK on a profile. One with a PIN (a stale picker) asks for it first.
+    fn select_profile(&mut self, id: ProfileId, now: Instant) {
+        match self.store().map(|st| st.profile(id)) {
+            Some(Ok(Some(p))) if p.has_pin => self.open(
+                Route::PinPad {
+                    purpose: PinPurpose::Unlock { profile: id.0 },
+                    name: p.name,
+                },
+                now,
+            ),
+            Some(Ok(Some(_))) => self.switch_profile(id, now),
+            Some(Ok(None)) => {
+                eprintln!("ember: profile {id} is gone");
+                self.refresh_profiles();
+            }
+            Some(Err(e)) => eprintln!("ember: profile: {}", scrub(&e)),
+            None => {}
+        }
+    }
+
+    /// Make `id` the active profile and remember it. Everything on screen showed the
+    /// previous profile's history and My List: close every layer (picker, Settings, Info),
+    /// rebuild the pages from scratch and land on Home.
+    fn switch_profile(&mut self, id: ProfileId, now: Instant) {
+        self.active_profile = id;
+        if let Some(st) = self.store() {
+            if let Err(e) = st.set_meta("active_profile", &id.0.to_string()) {
+                eprintln!("ember: active profile: {}", scrub(&e));
+            }
+        }
+        eprintln!("ember: profile {id} active");
+        self.stop_playback(now);
+        self.stack.clear();
+        self.page = Page::Home;
+        self.menu = None;
+        self.touched = [false; 4];
+        self.trex_answered.clear();
+        self.remap_all(now);
+        self.home.focus_home(now);
+    }
+
+    /// A finished PIN pad entry: verify the current PIN where the profile has one, then
+    /// unlock / store / clear. Wrong → the pad shakes and starts over. PINs are never logged.
+    fn submit_pin(
+        &mut self,
+        purpose: PinPurpose,
+        current: Option<&str>,
+        new: Option<&str>,
+        now: Instant,
+    ) {
+        let id = ProfileId(purpose.profile());
+        let Some(st) = self.store_mut() else {
+            self.pop_layer(|l| matches!(l, Layer::PinPad(_)));
+            return;
+        };
+        // True for a profile without a PIN (Set: nothing to verify).
+        match st.check_profile_pin(id, current.unwrap_or("")) {
+            Ok(true) => {}
+            Ok(false) => return self.reject_pin("Wrong PIN", now),
+            Err(e) => {
+                eprintln!("ember: PIN check: {}", scrub(&e));
+                return self.reject_pin("Profile not found", now);
+            }
+        }
+        let saved = match (purpose, new) {
+            (PinPurpose::Unlock { .. }, _) => Ok(()),
+            (PinPurpose::Set { .. } | PinPurpose::Change { .. }, Some(pin)) => {
+                st.set_profile_pin(id, Some(pin))
+            }
+            (PinPurpose::Set { .. } | PinPurpose::Change { .. }, None) => {
+                return self.reject_pin("Enter a new PIN", now);
+            }
+            (PinPurpose::Remove { .. }, _) => st.set_profile_pin(id, None),
+        };
+        if let Err(e) = saved {
+            let msg = match ProfileError::of(&e) {
+                Some(ProfileError::InvalidPin) => "PIN must be 4 digits",
+                _ => "Could not save the PIN",
+            };
+            eprintln!("ember: PIN: {}", scrub(&e));
+            return self.reject_pin(msg, now);
+        }
+        self.pop_layer(|l| matches!(l, Layer::PinPad(_)));
+        match purpose {
+            PinPurpose::Unlock { .. } => self.switch_profile(id, now),
+            _ => self.refresh_profiles(),
+        }
+    }
+
+    fn reject_pin(&mut self, msg: &str, now: Instant) {
+        if let Some(Layer::PinPad(p)) = self
+            .stack
+            .iter_mut()
+            .rev()
+            .find(|l| matches!(l, Layer::PinPad(_)))
+        {
+            p.reject(msg, now);
+        }
+    }
+
+    /// The profile-name keyboard's Save: a new profile (`id` None, next palette colour) or a
+    /// rename. The first letter is capitalised. A name the store refuses keeps the keyboard
+    /// open (there is no message line on it; the reason goes to the log).
+    fn save_profile_name(&mut self, id: Option<ProfileId>, name: &str) {
+        let name = capitalise(name);
+        let color = next_color(&self.profile_models());
+        let Some(st) = self.store_mut() else { return };
+        let saved = match id {
+            Some(id) => st.rename_profile(id, &name),
+            None => st.create_profile(&name, color).map(|p| {
+                eprintln!("ember: profile {} added", p.id);
+            }),
+        };
+        match saved {
+            Ok(()) => {
+                self.pop_layer(|l| matches!(l, Layer::Keyboard(_)));
+                self.refresh_profiles();
+            }
+            Err(e) => match ProfileError::of(&e) {
+                Some(pe) => eprintln!("ember: profile name refused: {pe}"),
+                None => eprintln!("ember: profile name: {}", scrub(&e)),
+            },
+        }
+    }
+
+    /// Settings → Delete profile. Deleting the active profile switches to profile 1 (its
+    /// PIN, if it has one, is asked for through the startup picker).
+    fn delete_profile(&mut self, id: ProfileId, now: Instant) {
+        let Some(st) = self.store_mut() else { return };
+        if let Err(e) = st.delete_profile(id) {
+            eprintln!("ember: delete profile: {}", scrub(&e));
+            self.refresh_profiles();
+            return;
+        }
+        eprintln!("ember: profile {id} deleted");
+        if id != self.active_profile {
+            self.refresh_profiles();
+            return;
+        }
+        // Profile 1 always exists and cannot be deleted.
+        self.switch_profile(ProfileId::DEFAULT, now);
+        let owner_locked = self
+            .store()
+            .and_then(|st| st.profile(ProfileId::DEFAULT).ok().flatten())
+            .is_some_and(|p| p.has_pin);
+        if owner_locked {
+            self.open(Route::Profiles { gate: true }, now);
+        }
+    }
+
+    /// Remove the topmost layer `f` matches.
+    fn pop_layer(&mut self, f: impl Fn(&Layer) -> bool) {
+        if let Some(i) = self.stack.iter().rposition(f) {
+            self.stack.remove(i);
         }
     }
 
@@ -1364,13 +1738,7 @@ impl Shell {
     }
 
     fn pop_settings(&mut self) {
-        if let Some(i) = self
-            .stack
-            .iter()
-            .rposition(|l| matches!(l, Layer::Settings(_)))
-        {
-            self.stack.remove(i);
-        }
+        self.pop_layer(|l| matches!(l, Layer::Settings(_)));
     }
 
     fn with_player(
@@ -1389,10 +1757,11 @@ impl Shell {
         self.home_stale = true;
         let Some(d) = self.data.as_mut() else { return };
         let Some(r) = map::data_ref(item) else { return };
-        if let Err(e) = d.store.mark_watched(ProfileId::DEFAULT, &r, watched) {
+        if let Err(e) = d.store.mark_watched(self.active_profile, &r, watched) {
             eprintln!("ember: mark watched: {}", scrub(&e));
         }
-        if item.source == Source::Jellyfin {
+        // Jellyfin's own played state belongs to the owner profile (1) only.
+        if item.source == Source::Jellyfin && self.active_profile == ProfileId::DEFAULT {
             if self.opts.no_report {
                 eprintln!("ember: --no-report: watched state not sent to Jellyfin");
             } else if let Some(s) = &d.sync {
@@ -1428,7 +1797,7 @@ impl Shell {
             return;
         };
         let mut state = PlaybackState::default();
-        let (load, what, duration) = match req.item.source {
+        let (load, what, duration, next) = match req.item.source {
             Source::Live => {
                 let Some(xt) = &d.xt else {
                     eprintln!("ember: live TV: Xtream is not configured");
@@ -1446,13 +1815,14 @@ impl Shell {
                     LoadRequest::new(url).live(),
                     What::Live(req.item.clone()),
                     0.0,
+                    None,
                 )
             }
             Source::Jellyfin | Source::Trex => {
                 let Some(r) = map::data_ref(&req.item) else {
                     return;
                 };
-                let target = match d.store.play_target(ProfileId::DEFAULT, &r) {
+                let target = match d.store.play_target(self.active_profile, &r) {
                     Ok(Some(t)) => t,
                     Ok(None) => {
                         eprintln!("ember: nothing to play for {}", req.item.id);
@@ -1489,7 +1859,7 @@ impl Shell {
                 };
                 let details = d
                     .store
-                    .details(ProfileId::DEFAULT, &target.item)
+                    .details(self.active_profile, &target.item)
                     .ok()
                     .flatten();
                 state.title = target.title.clone();
@@ -1508,14 +1878,123 @@ impl Shell {
                     }
                 }
                 self.play_fileinfo = details.map(|x| x.fileinfo).unwrap_or_default();
+                // Up next: from the episode that plays (a show resolves to one above).
+                let next = match d.store.next_episode(&target.item) {
+                    Ok(Some(n)) => {
+                        let autoplay = d
+                            .store
+                            .profile(self.active_profile)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|p| p.autoplay);
+                        Some((n, autoplay))
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        eprintln!("ember: next episode: {}", self.scrub(&e.to_string()));
+                        None
+                    }
+                };
                 (
                     url_req,
                     What::Vod(map::ui_ref(&target.item)),
                     target.duration_secs as f64,
+                    next,
                 )
             }
         };
+        let up_next = next.map(|(next, autoplay)| {
+            let thumb = next.thumb.clone().unwrap_or_default();
+            self.art.resolve(&thumb); // start the download now
+            UpNext {
+                next,
+                thumb,
+                clock: UpNextClock::new(autoplay),
+            }
+        });
         self.begin(load, what, state, duration, now);
+        if self.session.is_some() {
+            self.up_next = up_next;
+        }
+    }
+
+    /// The Up-next card's Play now, its countdown at 0, or an EOF while it shows: the normal
+    /// stop path (progress + Jellyfin Stopped), then the episode marked finished (the last
+    /// write: `record_progress` recomputes `finished` from the position), then the next
+    /// episode (resumed if the profile has a position in it). The screens below the player
+    /// are not refreshed in between, unless the next episode fails to start.
+    fn play_next(&mut self, now: Instant) {
+        let Some(u) = self.up_next.take() else {
+            return;
+        };
+        let Some(What::Vod(current)) = self.session.as_ref().map(|s| s.what.clone()) else {
+            return;
+        };
+        let next = map::ui_ref(&u.next.item);
+        self.advances += 1;
+        eprintln!(
+            "ember: up next: S{}E{} ({:?} {})",
+            u.next.season, u.next.episode, next.source, next.id
+        );
+        self.end_session();
+        if let (Some(d), Some(r)) = (self.data.as_mut(), map::data_ref(&current)) {
+            if let Err(e) = d.store.mark_finished(self.active_profile, &r) {
+                eprintln!("ember: history: {}", scrub(&e));
+            }
+        }
+        self.play(
+            PlayRequest {
+                item: next,
+                resume: None,
+            },
+            now,
+        );
+        if self.session.is_none() {
+            self.back_from_player(now);
+        }
+    }
+
+    /// Feed the Up-next clock the position and the time; show, count down, hide or advance.
+    fn drive_up_next(&mut self, now: Instant) -> bool {
+        let (Some(s), Some(u)) = (self.session.as_ref(), self.up_next.as_mut()) else {
+            return false;
+        };
+        if !s.loaded {
+            return false;
+        }
+        let snap = s.snapshot();
+        // No position while seeking / after the end: not a reason to hide the card.
+        let at = snap
+            .time_pos
+            .map(|pos| u.clock.on_position(pos, s.duration(), now));
+        let tick = u.clock.on_tick(now, snap.paused);
+        let mut dirty = false;
+        for step in at.into_iter().chain([tick]) {
+            dirty |= self.up_next_step(step, now);
+        }
+        dirty
+    }
+
+    fn up_next_step(&mut self, step: Step, now: Instant) -> bool {
+        let model = match step {
+            Step::Nothing => return false,
+            Step::Advance => {
+                self.play_next(now);
+                return true;
+            }
+            Step::Hide => None,
+            Step::Show(n) | Step::Countdown(n) => {
+                let Some(u) = &self.up_next else {
+                    return false;
+                };
+                // Resolved again each second: a thumb still downloading at Show lands later.
+                let url = u.thumb.clone();
+                let thumb = self.art.resolve(&url);
+                self.up_next.as_ref().map(|u| u.model(thumb, n))
+            }
+        };
+        self.osd_mut()
+            .is_some_and(|o| o.update(|st| st.up_next = model))
     }
 
     fn play_file(&mut self, path: &str, now: Instant) {
@@ -1640,21 +2119,30 @@ impl Shell {
     /// Stop: write Trex history, report to Jellyfin (unless `--no-report`), refresh Continue
     /// Watching, release the audio device and drop back to the screen playback started from.
     fn stop_playback(&mut self, now: Instant) {
+        if self.end_session() {
+            self.back_from_player(now);
+        }
+    }
+
+    /// The player half of a stop: history for the active profile, the Jellyfin Stopped
+    /// report, mpv torn down, the OSD gone. UI sounds stay muted. False when nothing played.
+    fn end_session(&mut self) -> bool {
         self.subtitle_notice_until = None;
+        self.up_next = None;
         let Some(s) = self.session.as_ref() else {
             self.stack.retain(|l| !matches!(l, Layer::Osd(_)));
-            return;
+            return false;
         };
         let (pos, dur) = (s.position(), s.duration());
         let what = s.what.clone();
         let sid = s.play_session_id.clone();
         self.home_stale = true;
-        // Position first (local Trex history), then tear the player down.
+        // Position first (local history, both sources), then tear the player down.
         if let (Some(d), What::Vod(item)) = (self.data.as_mut(), &what) {
-            if let (Source::Trex, Some(r)) = (item.source, map::data_ref(item)) {
+            if let Some(r) = map::data_ref(item) {
                 if let Err(e) =
                     d.store
-                        .record_progress(ProfileId::DEFAULT, &r, pos as i64, dur as i64)
+                        .record_progress(self.active_profile, &r, pos as i64, dur as i64)
                 {
                     eprintln!("ember: history: {}", scrub(&e));
                 }
@@ -1667,9 +2155,6 @@ impl Shell {
         // now but glibc keeps them in its arenas; hand them back instead of waiting for the next
         // image batch (soak: 105 MB stayed resident through idle standby after a Live stop).
         release_heap();
-        if let Some(sfx) = &self.sfx {
-            sfx.set_muted(false);
-        }
         self.stack.retain(|l| !matches!(l, Layer::Osd(_)));
         eprintln!(
             "ember: stopped at {pos:.0}/{dur:.0} s (mpv destroyed in {} ms)",
@@ -1691,6 +2176,14 @@ impl Shell {
                     _ => sync.refresh_continue(),
                 }
             }
+        }
+        true
+    }
+
+    /// The UI half of a stop: sounds back, the screen playback started from refreshed.
+    fn back_from_player(&mut self, now: Instant) {
+        if let Some(sfx) = &self.sfx {
+            sfx.set_muted(false);
         }
         match self.stack.last() {
             Some(Layer::Info(_)) => self.refresh_info(now, true),
@@ -1714,23 +2207,19 @@ impl Shell {
             return;
         }
         if let (What::Vod(item), Some(d)) = (&s.what, self.data.as_mut()) {
-            match item.source {
-                Source::Jellyfin if !self.opts.no_report => {
-                    if let Some(sync) = &d.sync {
-                        sync.playback(PlaybackEvent::Progress, report(item, s, false));
-                    }
+            if item.source == Source::Jellyfin && !self.opts.no_report {
+                if let Some(sync) = &d.sync {
+                    sync.playback(PlaybackEvent::Progress, report(item, s, false));
                 }
-                Source::Trex => {
-                    if let Some(r) = map::data_ref(item) {
-                        let _ = d.store.record_progress(
-                            ProfileId::DEFAULT,
-                            &r,
-                            s.position() as i64,
-                            s.duration() as i64,
-                        );
-                    }
-                }
-                _ => {}
+            }
+            // Local history for both sources (Jellyfin's own resume state is not read).
+            if let Some(r) = map::data_ref(item) {
+                let _ = d.store.record_progress(
+                    self.active_profile,
+                    &r,
+                    s.position() as i64,
+                    s.duration() as i64,
+                );
             }
         }
     }
@@ -1765,6 +2254,8 @@ impl Shell {
         };
         let mut dirty = s.frame_due();
         let mut ended = false;
+        // The end was a real EOF (not an error, not a live stream giving up).
+        let mut eof = false;
         let mut props = false;
         for e in s.drain() {
             match e {
@@ -1785,10 +2276,14 @@ impl Shell {
                     }
                     // Live streams restart themselves (LiveRestart / LiveGaveUp).
                     if !s.is_live() && matches!(reason, EndReason::Eof | EndReason::Error) {
+                        eof = !ended && reason == EndReason::Eof;
                         ended = true;
                     }
                 }
-                Event::LiveGaveUp => ended = true,
+                Event::LiveGaveUp => {
+                    ended = true;
+                    eof = false;
+                }
                 Event::LiveRestart { attempt, delay } => {
                     eprintln!("ember: live stream dropped, retry {attempt} in {delay:?}");
                 }
@@ -1816,8 +2311,14 @@ impl Shell {
         }
         self.periodic(now);
         if ended {
-            self.stop_playback(now);
+            if advances_at_end(eof, self.up_next.as_ref()) {
+                self.play_next(now);
+            } else {
+                self.stop_playback(now);
+            }
             dirty = true;
+        } else {
+            dirty |= self.drive_up_next(now);
         }
         dirty
     }
@@ -1885,7 +2386,7 @@ impl Shell {
     fn remap_home(&mut self, now: Instant) {
         let Some(d) = &self.data else { return };
         self.home_stale = false;
-        match d.store.home(ProfileId::DEFAULT) {
+        match d.store.home(self.active_profile) {
             Ok(h) => {
                 let data = map::home(&h, &mut self.art);
                 self.home.set_data(data, now);
@@ -1896,7 +2397,7 @@ impl Shell {
 
     fn remap_jellyfin(&mut self, now: Instant) {
         let Some(d) = &self.data else { return };
-        match map::jellyfin(&d.store, &mut self.art) {
+        match map::jellyfin(&d.store, self.active_profile, &mut self.art) {
             Ok(v) if !self.touched[Page::Jellyfin as usize] => {
                 self.jellyfin = JellyfinScreen::new(v, now)
             }
@@ -1907,7 +2408,7 @@ impl Shell {
 
     fn remap_trex(&mut self, now: Instant) {
         let Some(d) = &self.data else { return };
-        match map::trex(&d.store, &mut self.art) {
+        match map::trex(&d.store, self.active_profile, &mut self.art) {
             Ok(v) if !self.touched[Page::Trex as usize] => {
                 self.trex = TrexScreen::new(v, now);
                 self.trex_answered.clear();
@@ -1917,7 +2418,9 @@ impl Shell {
         }
         // Re-answer the pages already shown (new art, or a re-synced catalogue).
         for req in self.trex_answered.clone() {
-            if let Ok((total, items)) = map::trex_page(&d.store, &req.query, &mut self.art) {
+            if let Ok((total, items)) =
+                map::trex_page(&d.store, self.active_profile, &req.query, &mut self.art)
+            {
                 self.trex
                     .set_page(req.generation, total, req.query.offset as usize, items, now);
             }
@@ -1971,13 +2474,15 @@ impl Shell {
     fn answer_trex(&mut self, now: Instant) {
         while let Some(req) = self.trex.take_request() {
             let (total, items) = match &self.data {
-                Some(d) => match map::trex_page(&d.store, &req.query, &mut self.art) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("ember: trex search: {}", scrub(&e));
-                        (0, Vec::new())
+                Some(d) => {
+                    match map::trex_page(&d.store, self.active_profile, &req.query, &mut self.art) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("ember: trex search: {}", scrub(&e));
+                            (0, Vec::new())
+                        }
                     }
-                },
+                }
                 None => sample_search(&self.opts.sample_dir, &req.query),
             };
             self.trex
@@ -2076,6 +2581,7 @@ impl Shell {
             changed |= self.pump_player(now);
         }
         self.periodic(now);
+        changed |= self.drive_up_next(now);
         if self.epg_until.is_some_and(|t| map::unix_now() >= t) {
             self.remap_live(now);
             self.refresh_live_osd();
@@ -2167,6 +2673,9 @@ impl Shell {
         if let Some(t) = self.subtitle_notice_until {
             d = d.min(t);
         }
+        if let Some(t) = self.up_next.as_ref().and_then(|u| u.clock.deadline()) {
+            d = d.min(t);
+        }
         d.max(now)
     }
 
@@ -2243,8 +2752,17 @@ impl Shell {
                 widgets::top_menu(r, self.page, menu, self.home.clock());
             }
         }
+        // Settings under the profile-name keyboard or the PIN pad: its card would show
+        // through their dimmed backdrop, under their text.
+        let covered = self.stack[first..]
+            .iter()
+            .rposition(|l| matches!(l, Layer::Keyboard(_) | Layer::PinPad(_)))
+            .map_or(0, |i| first + i);
         for (k, l) in self.stack[first..].iter().enumerate() {
             let top = first + k + 1 == n;
+            if first + k < covered && matches!(l, Layer::Settings(_)) {
+                continue;
+            }
             draw_screen(l.screen(), r, now, !top);
         }
     }
@@ -2689,6 +3207,521 @@ mod tests {
         press(&mut s, now, &[Key::Back]);
         assert!(s.stack.is_empty());
         assert_eq!(s.page, Page::Jellyfin);
+    }
+
+    // ---- profiles and Up-next --------------------------------------------------------
+
+    /// A shell over a real (in-memory) store, as on the appliance but with nothing synced.
+    fn store_shell(store: Store) -> (Shell, Instant) {
+        let now = Instant::now();
+        let opts = Options {
+            sample_dir: "unused".into(),
+            no_sfx: true,
+            no_sync: true,
+            no_power: true,
+            ..Default::default()
+        };
+        let data = Data {
+            cfg: Config::default(),
+            store,
+            sync: None,
+            jf: None,
+            xt: None,
+            bazarr: None,
+            mdb: None,
+        };
+        (Shell::with_data(opts, Some(data), now), now)
+    }
+
+    fn st(s: &Shell) -> &Store {
+        s.store().unwrap()
+    }
+
+    fn gate_up(s: &Shell) -> bool {
+        matches!(s.stack.last(), Some(Layer::Profiles(p)) if p.gate())
+    }
+
+    fn two_profiles() -> (Store, ProfileId) {
+        let mut store = Store::open_in_memory().unwrap();
+        let kids = store.create_profile("Kids", 1).unwrap().id;
+        (store, kids)
+    }
+
+    #[test]
+    fn the_gate_shows_only_when_there_is_a_choice_or_a_pin() {
+        let (s, _) = store_shell(Store::open_in_memory().unwrap());
+        assert!(
+            s.stack.is_empty(),
+            "one profile without a PIN: straight to Home"
+        );
+        assert_eq!(s.active_profile, ProfileId::DEFAULT);
+
+        let (store, _) = two_profiles();
+        let (s, _) = store_shell(store);
+        assert!(gate_up(&s), "two profiles: who's watching?");
+        assert_eq!(s.page, Page::Home, "over Home");
+
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .set_profile_pin(ProfileId::DEFAULT, Some("1234"))
+            .unwrap();
+        let (s, _) = store_shell(store);
+        assert!(gate_up(&s), "the only profile has a PIN");
+
+        let (s, _) = shell();
+        assert!(s.stack.is_empty(), "the sample library starts on Home");
+    }
+
+    #[test]
+    fn the_gate_keeps_the_remote_until_a_profile_is_chosen() {
+        let (store, kids) = two_profiles();
+        let (mut s, now) = store_shell(store);
+        press(&mut s, now, &[Key::Back, Key::Home, Key::Menu]);
+        assert!(gate_up(&s));
+        press(&mut s, now, &[Key::Right, Key::Ok]);
+        assert!(s.stack.is_empty(), "picked: Home");
+        assert_eq!(s.active_profile, kids);
+    }
+
+    #[test]
+    fn selecting_a_profile_is_remembered_and_keeps_its_own_list() {
+        let (store, kids) = two_profiles();
+        let (mut s, now) = store_shell(store);
+        let movie = ItemRef {
+            source: Source::Trex,
+            kind: Kind::Movie,
+            id: "42".into(),
+        };
+        let r = map::data_ref(&movie).unwrap();
+        s.command(Command::SelectProfile(kids.0), now);
+        assert_eq!(s.active_profile, kids);
+        assert_eq!(
+            st(&s).meta("active_profile").unwrap().as_deref(),
+            Some(kids.0.to_string().as_str())
+        );
+        assert!(s.stack.is_empty(), "the picker closed");
+        s.command(
+            Command::SetMyList {
+                item: movie.clone(),
+                on: true,
+            },
+            now,
+        );
+        assert!(st(&s).in_my_list(kids, &r).unwrap());
+        assert!(!st(&s).in_my_list(ProfileId::DEFAULT, &r).unwrap());
+
+        // A restart comes back as Kids (the gate still asks, focused on Kids).
+        let Data { store, .. } = s.data.take().unwrap();
+        let (s, _) = store_shell(store);
+        assert_eq!(s.active_profile, kids);
+        assert!(matches!(s.stack.last(), Some(Layer::Profiles(p)) if p.focus() == 1));
+    }
+
+    #[test]
+    fn a_remembered_profile_that_is_gone_falls_back_to_profile_one() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_meta("active_profile", "9").unwrap();
+        let (s, _) = store_shell(store);
+        assert_eq!(s.active_profile, ProfileId::DEFAULT);
+    }
+
+    #[test]
+    fn a_pin_profile_unlocks_only_with_its_pin() {
+        let (mut store, kids) = two_profiles();
+        store.set_profile_pin(kids, Some("2580")).unwrap();
+        let (mut s, now) = store_shell(store);
+        press(&mut s, now, &[Key::Right, Key::Ok]);
+        assert!(matches!(s.stack.last(), Some(Layer::PinPad(_))));
+        let submit = |pin: &str| Command::SubmitPin {
+            purpose: PinPurpose::Unlock { profile: kids.0 },
+            current: Some(pin.into()),
+            new: None,
+        };
+        s.command(submit("1111"), now);
+        match s.stack.last() {
+            Some(Layer::PinPad(p)) => assert_eq!(p.message(), "Wrong PIN"),
+            _ => panic!("the pad stays after a wrong PIN"),
+        }
+        assert_eq!(s.active_profile, ProfileId::DEFAULT);
+        s.command(submit("2580"), now);
+        assert!(s.stack.is_empty(), "pad and picker closed");
+        assert_eq!(s.active_profile, kids);
+        // A stale picker's SelectProfile on a PIN profile asks for the PIN.
+        s.command(Command::SelectProfile(kids.0), now);
+        assert!(matches!(s.stack.last(), Some(Layer::PinPad(_))));
+    }
+
+    #[test]
+    fn set_change_and_remove_a_pin_from_settings() {
+        let (mut s, now) = store_shell(Store::open_in_memory().unwrap());
+        let one = ProfileId::DEFAULT;
+        s.open(Route::Settings, now);
+        let pin = |s: &mut Shell, purpose, current: Option<&str>, new: Option<&str>| {
+            s.open(
+                Route::PinPad {
+                    purpose,
+                    name: "Home".into(),
+                },
+                now,
+            );
+            s.command(
+                Command::SubmitPin {
+                    purpose,
+                    current: current.map(String::from),
+                    new: new.map(String::from),
+                },
+                now,
+            );
+        };
+        pin(&mut s, PinPurpose::Set { profile: 1 }, None, Some("1234"));
+        assert!(
+            matches!(s.stack.last(), Some(Layer::Settings(_))),
+            "pad closed"
+        );
+        assert!(st(&s).check_profile_pin(one, "1234").unwrap());
+        let Some(Layer::Settings(set)) = s.stack.last() else {
+            unreachable!()
+        };
+        assert!(set.model().profile.has_pin, "Settings refreshed");
+
+        pin(
+            &mut s,
+            PinPurpose::Change { profile: 1 },
+            Some("0000"),
+            Some("4321"),
+        );
+        assert!(
+            matches!(s.stack.last(), Some(Layer::PinPad(_))),
+            "wrong current"
+        );
+        s.stack.pop();
+        pin(
+            &mut s,
+            PinPurpose::Change { profile: 1 },
+            Some("1234"),
+            Some("4321"),
+        );
+        assert!(st(&s).check_profile_pin(one, "4321").unwrap());
+        assert!(!st(&s).check_profile_pin(one, "1234").unwrap());
+
+        pin(
+            &mut s,
+            PinPurpose::Remove { profile: 1 },
+            Some("4321"),
+            None,
+        );
+        assert!(!st(&s).profile(one).unwrap().unwrap().has_pin);
+        assert!(matches!(s.stack.last(), Some(Layer::Settings(_))));
+    }
+
+    #[test]
+    fn add_rename_and_delete_profiles_through_settings() {
+        let (mut s, now) = store_shell(Store::open_in_memory().unwrap());
+        s.open(Route::Settings, now);
+        // Root: Refresh, Audio, Info, Power, Profile → Profile: Switch, Rename, Colour,
+        // Autoplay, Set PIN, Add profile.
+        press(&mut s, now, &[Key::Down; 4]);
+        press(&mut s, now, &[Key::Ok]);
+        press(&mut s, now, &[Key::Down; 5]);
+        press(&mut s, now, &[Key::Ok]);
+        assert!(matches!(s.stack.last(), Some(Layer::Keyboard(_))));
+        s.command(
+            Command::CreateProfile {
+                name: "kids".into(),
+            },
+            now,
+        );
+        assert!(
+            matches!(s.stack.last(), Some(Layer::Settings(_))),
+            "keyboard closed"
+        );
+        let kids = st(&s).profiles().unwrap()[1].clone();
+        assert_eq!(kids.name, "Kids", "first letter capitalised");
+        assert_eq!(kids.color, 1, "the next free palette colour");
+        let Some(Layer::Settings(set)) = s.stack.last() else {
+            unreachable!()
+        };
+        assert_eq!(set.model().profiles.len(), 2, "Settings refreshed");
+
+        // A name the store refuses keeps the keyboard open.
+        s.open(
+            Route::ProfileName {
+                profile: Some(kids.id.0),
+                text: String::new(),
+            },
+            now,
+        );
+        s.command(
+            Command::RenameProfile {
+                id: kids.id.0,
+                name: "x".repeat(30),
+            },
+            now,
+        );
+        assert!(matches!(s.stack.last(), Some(Layer::Keyboard(_))));
+        s.command(
+            Command::RenameProfile {
+                id: kids.id.0,
+                name: "  ünal ".into(),
+            },
+            now,
+        );
+        assert!(matches!(s.stack.last(), Some(Layer::Settings(_))));
+        assert_eq!(st(&s).profile(kids.id).unwrap().unwrap().name, "Ünal");
+
+        s.command(
+            Command::SetAutoplay {
+                id: kids.id.0,
+                on: false,
+            },
+            now,
+        );
+        s.command(
+            Command::SetProfileColor {
+                id: kids.id.0,
+                color: 5,
+            },
+            now,
+        );
+        let p = st(&s).profile(kids.id).unwrap().unwrap();
+        assert_eq!((p.autoplay, p.color), (false, 5));
+        assert!(
+            matches!(s.stack.last(), Some(Layer::Settings(_))),
+            "stays open"
+        );
+
+        // Delete the active profile: back to profile 1, everything closed.
+        s.command(Command::SelectProfile(kids.id.0), now);
+        assert_eq!(s.active_profile, kids.id);
+        s.open(Route::Settings, now);
+        press(&mut s, now, &[Key::Down; 4]);
+        press(&mut s, now, &[Key::Ok]);
+        // Switch, Rename, Colour, Autoplay, Set PIN, Add, Delete.
+        press(&mut s, now, &[Key::Down; 6]);
+        press(&mut s, now, &[Key::Ok, Key::Up, Key::Ok]);
+        assert_eq!(st(&s).profiles().unwrap().len(), 1);
+        assert_eq!(s.active_profile, ProfileId::DEFAULT);
+        assert_eq!(st(&s).meta("active_profile").unwrap().as_deref(), Some("1"));
+        assert!(s.stack.is_empty());
+        assert_eq!(s.page, Page::Home);
+    }
+
+    #[test]
+    fn names_and_colours() {
+        assert_eq!(capitalise(" sam "), "Sam");
+        assert_eq!(capitalise("ılgın"), "Ilgın");
+        assert_eq!(capitalise(""), "");
+        let p = |color| ProfileModel {
+            color,
+            ..Default::default()
+        };
+        assert_eq!(next_color(&[p(0)]), 1);
+        assert_eq!(next_color(&[p(0), p(2)]), 1);
+        assert_eq!(next_color(&(0..8).map(p).collect::<Vec<_>>()), 0);
+    }
+
+    fn next_ep() -> ember_data::model::NextEpisode {
+        ember_data::model::NextEpisode {
+            item: ember_data::model::ItemRef {
+                source: ember_data::model::Source::Trex,
+                kind: ember_data::model::Kind::Episode,
+                id: "e2".into(),
+            },
+            show_title: "Show".into(),
+            season: 2,
+            episode: 5,
+            title: "The Next One".into(),
+            thumb: None,
+        }
+    }
+
+    /// A headless Trex episode with the Up-next plan `play()` would make.
+    fn playing_episode(s: &mut Shell, now: Instant, autoplay: bool) {
+        let what = What::Vod(ItemRef {
+            source: Source::Trex,
+            kind: Kind::Episode,
+            id: "e1".into(),
+        });
+        s.session = Some(Session::headless(what, LoadRequest::new(CLIP)).unwrap());
+        s.stack.push(Layer::Osd(Box::new(Osd::new(
+            PlaybackState::default(),
+            now,
+        ))));
+        s.up_next = Some(UpNext {
+            next: next_ep(),
+            thumb: String::new(),
+            clock: UpNextClock::new(autoplay),
+        });
+    }
+
+    fn card(s: &mut Shell) -> Option<UpNextModel> {
+        s.osd_mut().and_then(|o| o.state().up_next.clone())
+    }
+
+    #[test]
+    fn the_up_next_card_shows_counts_down_and_cancels() {
+        let (mut s, now) = shell();
+        playing_episode(&mut s, now, true);
+        let step = s
+            .up_next
+            .as_mut()
+            .unwrap()
+            .clock
+            .on_position(1475.0, 1500.0, now);
+        assert_eq!(step, Step::Show(10));
+        assert!(s.up_next_step(step, now), "redraw for the card");
+        let m = card(&mut s).expect("card in the OSD state");
+        assert_eq!(
+            (m.label.as_str(), m.title.as_str(), m.countdown),
+            ("S2 · E5", "The Next One", Some(10))
+        );
+        assert!(
+            s.next_deadline(now) <= now + Duration::from_secs(1),
+            "the countdown's second is in the loop"
+        );
+        let t = now + Duration::from_secs(1);
+        let step = s.up_next.as_mut().unwrap().clock.on_tick(t, false);
+        s.up_next_step(step, t);
+        assert_eq!(card(&mut s).unwrap().countdown, Some(9));
+        // A real EOF now would advance; after Cancel it behaves as before.
+        assert!(advances_at_end(true, s.up_next.as_ref()));
+        assert!(
+            !advances_at_end(false, s.up_next.as_ref()),
+            "an error end never"
+        );
+        s.command(Command::CancelUpNext, now);
+        assert_eq!(card(&mut s), None);
+        assert!(!advances_at_end(true, s.up_next.as_ref()));
+        s.key(Key::Stop, now);
+        assert!(stopped(&s));
+        assert!(s.up_next.is_none(), "the plan ends with the session");
+    }
+
+    #[test]
+    fn eof_never_advances_without_the_card() {
+        let (mut s, now) = shell();
+        playing_episode(&mut s, now, true);
+        assert!(
+            !advances_at_end(true, s.up_next.as_ref()),
+            "card never shown"
+        );
+        assert!(!advances_at_end(true, None), "not an episode / end of show");
+        playing_episode(&mut s, now, false);
+        let step = s
+            .up_next
+            .as_mut()
+            .unwrap()
+            .clock
+            .on_position(1495.0, 1500.0, now);
+        assert_eq!(step, Step::Nothing, "autoplay off");
+        assert!(!advances_at_end(true, s.up_next.as_ref()));
+        s.shutdown();
+    }
+
+    /// Trex show 7 with S1E1 ("101") and S1E2 ("102"); the shell is on Kids, with S1E1's
+    /// Up-next plan pointing at S1E2.
+    fn show_shell() -> (Shell, Instant, ProfileId) {
+        let (mut store, kids) = two_profiles();
+        let ep = |id: &str, episode| ember_data::store::write::TrexEpisodeRow {
+            id: id.into(),
+            season: 1,
+            episode,
+            duration_secs: 1500,
+            ..Default::default()
+        };
+        store
+            .put_trex_details(
+                "show",
+                "7",
+                &serde_json::json!({}),
+                Some(&[ep("101", 1), ep("102", 2)]),
+            )
+            .unwrap();
+        let (mut s, now) = store_shell(store);
+        s.command(Command::SelectProfile(kids.0), now);
+        (s, now, kids)
+    }
+
+    fn s1e1() -> ember_data::model::ItemRef {
+        ember_data::model::ItemRef {
+            source: ember_data::model::Source::Trex,
+            kind: ember_data::model::Kind::Episode,
+            id: "101".into(),
+        }
+    }
+
+    fn s1e1_watched(s: &Shell, p: ProfileId) -> bool {
+        let show = ember_data::model::ItemRef {
+            source: ember_data::model::Source::Trex,
+            kind: ember_data::model::Kind::Show,
+            id: "7".into(),
+        };
+        st(s).episodes(p, &show, 1).unwrap()[0].watched
+    }
+
+    /// The plan `play()` makes for S1E1, over a headless session of `load`.
+    fn play_s1e1(s: &mut Shell, load: LoadRequest) {
+        let next = st(s).next_episode(&s1e1()).unwrap().expect("S1E2 is next");
+        let what = What::Vod(map::ui_ref(&s1e1()));
+        s.session = Some(Session::headless(what, load).unwrap());
+        s.stack.push(Layer::Osd(Box::new(Osd::new(
+            PlaybackState::default(),
+            Instant::now(),
+        ))));
+        s.up_next = Some(UpNext {
+            next,
+            thumb: String::new(),
+            clock: UpNextClock::new(true),
+        });
+    }
+
+    #[test]
+    fn play_next_marks_the_episode_finished_for_the_active_profile_only() {
+        let (mut s, now, kids) = show_shell();
+        play_s1e1(&mut s, LoadRequest::new(CLIP));
+        s.command(Command::PlayNext, now);
+        // No Xtream account in the test: the next episode cannot start, so the player is gone.
+        assert!(stopped(&s));
+        assert!(s.up_next.is_none());
+        assert_eq!(s.advances, 1);
+        assert!(s1e1_watched(&s, kids), "S1E1 finished for Kids");
+        assert!(!s1e1_watched(&s, ProfileId::DEFAULT), "not for Home");
+    }
+
+    #[test]
+    fn the_card_shows_near_the_end_and_a_real_eof_moves_on() {
+        let (mut s, _, kids) = show_shell();
+        // 125 s clip, started 4 s before its end: inside the 30 s lead window.
+        let clip = "av://lavfi:testsrc=duration=125:size=160x120:rate=25";
+        play_s1e1(&mut s, LoadRequest::new(clip).start(121.0));
+        let give_up = Instant::now() + Duration::from_secs(15);
+        let mut card_seen = false;
+        while s.session.is_some() && Instant::now() < give_up {
+            s.pump(Instant::now());
+            card_seen |= s.osd_mut().is_some_and(|o| o.state().up_next.is_some());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(card_seen, "the card showed in the last 30 s");
+        assert!(stopped(&s), "EOF ended the session");
+        assert!(s.up_next.is_none());
+        assert_eq!(s.advances, 1, "the EOF with the card up advanced");
+        assert!(s1e1_watched(&s, kids));
+    }
+
+    #[test]
+    fn an_eof_after_cancel_stops_as_before() {
+        let (mut s, now, _) = show_shell();
+        let clip = "av://lavfi:testsrc=duration=125:size=160x120:rate=25";
+        play_s1e1(&mut s, LoadRequest::new(clip).start(121.0));
+        s.command(Command::CancelUpNext, now);
+        let give_up = Instant::now() + Duration::from_secs(15);
+        while s.session.is_some() && Instant::now() < give_up {
+            s.pump(Instant::now());
+            assert!(s.osd_mut().is_none_or(|o| o.state().up_next.is_none()));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(stopped(&s));
+        assert_eq!(s.advances, 0, "no next episode after Cancel");
     }
 
     #[test]

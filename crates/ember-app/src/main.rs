@@ -19,6 +19,7 @@ mod playback;
 mod sample;
 mod shell;
 mod system;
+mod upnext;
 
 use std::path::PathBuf;
 

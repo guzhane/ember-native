@@ -130,10 +130,10 @@ pub fn poster(c: &dm::Card, art: &mut Art, tag: Tag) -> Poster {
 }
 
 /// Newest added first; the 8 newest unwatched carry the NEW tag (as the skin does).
-pub fn jellyfin(store: &Store, art: &mut Art) -> Res<JellyfinData> {
+pub fn jellyfin(store: &Store, profile: ProfileId, art: &mut Art) -> Res<JellyfinData> {
     let wall = |kind, art: &mut Art| -> Res<Vec<Poster>> {
         let cards = store
-            .jellyfin_wall(ProfileId::DEFAULT, kind, dm::WallSort::DateAdded)
+            .jellyfin_wall(profile, kind, dm::WallSort::DateAdded)
             .map_err(err)?;
         Ok(cards
             .iter()
@@ -155,9 +155,9 @@ pub fn jellyfin(store: &Store, art: &mut Art) -> Res<JellyfinData> {
     })
 }
 
-pub fn trex(store: &Store, art: &mut Art) -> Res<TrexData> {
+pub fn trex(store: &Store, profile: ProfileId, art: &mut Art) -> Res<TrexData> {
     let tab = |kind, art: &mut Art| -> Res<TrexTab> {
-        let rows = store.trex_browse(ProfileId::DEFAULT, kind).map_err(err)?;
+        let rows = store.trex_browse(profile, kind).map_err(err)?;
         let row = |id: &str, art: &mut Art, ranked: bool| -> Vec<Poster> {
             rows.iter()
                 .find(|r| r.id == id)
@@ -202,6 +202,7 @@ pub fn trex(store: &Store, art: &mut Art) -> Res<TrexData> {
 /// One page of a Trex search/filter, straight from SQLite.
 pub fn trex_page(
     store: &Store,
+    profile: ProfileId,
     q: &ember_ui::trex::TrexQuery,
     art: &mut Art,
 ) -> Res<(usize, Vec<Poster>)> {
@@ -212,7 +213,7 @@ pub fn trex_page(
     dq.offset = q.offset;
     dq.limit = q.limit;
     let t0 = std::time::Instant::now();
-    let page = store.trex_search(ProfileId::DEFAULT, &dq).map_err(err)?;
+    let page = store.trex_search(profile, &dq).map_err(err)?;
     let t1 = std::time::Instant::now();
     let items = page
         .items
@@ -356,20 +357,23 @@ fn is_crew(role: &str) -> bool {
     matches!(role, "Director" | "Created by" | "Creator" | "Writer")
 }
 
-pub fn info(store: &Store, item: &ItemRef, art: &mut Art) -> Res<Option<(InfoView, bool)>> {
+pub fn info(
+    store: &Store,
+    profile: ProfileId,
+    item: &ItemRef,
+    art: &mut Art,
+) -> Res<Option<(InfoView, bool)>> {
     let Some(r) = data_ref(item) else {
         return Ok(None);
     };
-    let Some(d) = store.details(ProfileId::DEFAULT, &r).map_err(err)? else {
+    let Some(d) = store.details(profile, &r).map_err(err)? else {
         return Ok(None);
     };
     let mut seasons = Vec::new();
     let mut next_up = None;
     if d.item.kind == dm::Kind::Show {
         for &n in &d.seasons {
-            let eps = store
-                .episodes(ProfileId::DEFAULT, &d.item, n)
-                .map_err(err)?;
+            let eps = store.episodes(profile, &d.item, n).map_err(err)?;
             if let Some(p) = &d.play {
                 if let Some(e) = eps.iter().find(|e| &e.item == p) {
                     next_up = Some(NextUp {
@@ -477,14 +481,23 @@ mod tests {
         let h = store.home(ProfileId::DEFAULT).unwrap();
         let home = home(&h, &mut art);
         assert!(home.spots.is_empty());
-        assert!(jellyfin(&store, &mut art).unwrap().movies.is_empty());
-        assert!(trex(&store, &mut art).unwrap().movies.new.is_empty());
+        assert!(jellyfin(&store, ProfileId::DEFAULT, &mut art)
+            .unwrap()
+            .movies
+            .is_empty());
+        assert!(trex(&store, ProfileId::DEFAULT, &mut art)
+            .unwrap()
+            .movies
+            .new
+            .is_empty());
         assert!(live(&store, &mut art).unwrap().favourites.is_empty());
         let none = ItemRef {
             source: Source::Trex,
             kind: Kind::Movie,
             id: "1".into(),
         };
-        assert!(info(&store, &none, &mut art).unwrap().is_none());
+        assert!(info(&store, ProfileId::DEFAULT, &none, &mut art)
+            .unwrap()
+            .is_none());
     }
 }

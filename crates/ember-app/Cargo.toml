@@ -19,6 +19,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 winit = "0.30.13"
 
+[dev-dependencies]
+serde_json = "1"
+
 # The Pi backend: KMS atomic modesetting + GBM scanout buffers (EGL comes through glutin),
 # and the remotes (evdev + HDMI-CEC).
 [target.'cfg(target_os = "linux")'.dependencies]
