@@ -1,45 +1,93 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Page not found · Ember</title>
-  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>404 — Ember</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #F6F5F1;
+      --ink: #141413;
+      --ink-2: #575652;
+      --line: rgba(20, 20, 19, 0.18);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141413;
+        --ink: #EEEDE8;
+        --ink-2: #A19F99;
+        --line: rgba(238, 237, 232, 0.18);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
     body {
-      font-family: 'Figtree', sans-serif;
-      background: #14171C;
-      color: #F2F4F8;
+      margin: 0;
       min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 32px;
-      text-align: center;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: "Manrope", system-ui, sans-serif;
     }
-    main { max-width: 480px; }
-    p.code { font-size: 14px; font-weight: 600; color: #F5B83D; letter-spacing: 0.08em; margin-bottom: 12px; }
-    h1 { font-size: 36px; line-height: 40px; font-weight: 600; text-wrap: balance; margin-bottom: 16px; }
-    p.desc { font-size: 16px; line-height: 24px; color: #A1A7B3; text-wrap: pretty; margin-bottom: 32px; }
+
+    main {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 16px;
+      max-width: 360px;
+    }
+
+    img {
+      width: 48px;
+      height: 48px;
+      border-radius: 10px;
+      display: block;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 28px;
+      line-height: 32px;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+    }
+
+    p {
+      margin: 0;
+      font-size: 15px;
+      line-height: 22px;
+      color: var(--ink-2);
+    }
+
     a {
-      display: inline-flex; align-items: center; gap: 8px;
-      background: #FFFFFF; color: #14171C; text-decoration: none;
-      font-size: 16px; font-weight: 600; padding: 8px 16px; border-radius: 9999px;
-      transition: transform 300ms cubic-bezier(0.22,1,0.36,1), background-color 300ms cubic-bezier(0.22,1,0.36,1);
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 500;
+      text-decoration: none;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 2px;
     }
-    a:hover { background: #E6E9EF; }
-    a:active { transform: scale(0.98); }
-    a:focus-visible { outline: 2px solid #F5B83D; outline-offset: 4px; }
+
+    a:hover {
+      border-color: var(--ink);
+    }
   </style>
 </head>
 <body>
   <main>
-    <p class="code">404</p>
-    <h1>This page is not here</h1>
-    <p class="desc">The link you followed may have moved or been removed. Head back to the Ember homepage to explore the architecture, benchmarks, and setup notes.</p>
+    <img src="./favicon.svg" alt="Ember mark" width="48" height="48">
+    <h1>No signal</h1>
+    <p>Nothing lives at this path.</p>
     <a href="./">Back to Ember</a>
   </main>
 </body>

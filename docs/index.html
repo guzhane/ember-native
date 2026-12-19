@@ -1,1049 +1,665 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Ember · A native Rust media center for small hardware</title>
-  <meta name="description" content="Ember is a lightweight, native Rust media center built for the Orange Pi 3 LTS with a custom GLES2 renderer, zero-copy DRM hardware video playback, and a vanilla LG webOS TV companion app.">
-  <meta property="og:title" content="Ember · A native Rust media center">
-  <meta property="og:description" content="Custom batched GLES2 UI at 0.16% idle CPU and 54 MB RSS on an Orange Pi 3 LTS, zero-copy DRM video via libmpv, and an LG webOS LAN companion app.">
-  <meta property="og:image" content="screenshots/home.jpg">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ember — Native Rust media center</title>
+  <meta name="description" content="A lightweight, native Rust media center built for the Orange Pi 3 LTS with a custom GLES2 renderer, zero-copy DRM video, and an LG webOS companion app.">
+  <meta property="og:title" content="Ember — Native Rust media center">
+  <meta property="og:description" content="0.16% idle CPU, ~54 MB RSS, custom GLES2 UI, zero-copy DRM playback via libmpv, and a vanilla LG webOS TV app.">
+  <meta property="og:image" content="https://guzhane.github.io/ember-native/screenshots/home.jpg">
   <meta property="og:type" content="website">
-  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <meta property="og:url" content="https://guzhane.github.io/ember-native/">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "FAQPage",
-    "mainEntity": [
-      {
-        "@type": "Question",
-        "name": "Is Ember a turnkey consumer app or a reference project?",
-        "acceptedAnswer": {
-          "@type": "Answer",
-          "text": "Ember runs daily as a personal living room appliance on an Orange Pi 3 LTS and an LG webOS TV. It is shared publicly as a working reference implementation for native Rust TV UIs, DRM/KMS rendering, and SBC media appliances."
-        }
-      },
-      {
-        "@type": "Question",
-        "name": "Why write a custom GLES2 renderer instead of using Kodi or a browser?",
-        "acceptedAnswer": {
-          "@type": "Answer",
-          "text": "On modest ARM boards like the Allwinner H6, browser engines and scripting runtimes burn idle CPU and memory. A batched GLES2 renderer straight on DRM/KMS keeps Ember at 0.16% idle CPU and ~54 MB RSS while holding 60 fps."
-        }
-      },
-      {
-        "@type": "Question",
-        "name": "How does hardware video playback work on the Orange Pi 3 LTS?",
-        "acceptedAnswer": {
-          "@type": "Answer",
-          "text": "Ember embeds libmpv with V4L2-request hardware decoding and zero-copy DRM Direct-to-Plane output, placing decoded video onto a dedicated hardware overlay plane underneath the GLES2 UI."
-        }
-      },
-      {
-        "@type": "Question",
-        "name": "Can I run Ember on a regular Linux desktop?",
-        "acceptedAnswer": {
-          "@type": "Answer",
-          "text": "Yes. Running cargo run --release -- --sample launches the full 1080p UI in a desktop window using built-in sample data, with no Jellyfin server or Orange Pi required."
-        }
-      }
-    ]
-  }
-  </script>
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Manrope:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #14171C;
-      --surface-1: #181818;
-      --surface-2: #1F1F1F;
-      --surface-3: #272727;
-      --border: #272727;
-      --border-strong: #313131;
-      --text: #F2F4F8;
-      --text-2: #C2C7D0;
-      --muted: #8E95A2;
-      --accent: #F5B83D;
-      --ink: #14171C;
+      --bg: #F6F5F1;
+      --bg-alt: #EFECE6;
+      --ink: #141413;
+      --ink-2: #575652;
+      --ink-3: #85837D;
+      --line: rgba(20, 20, 19, 0.12);
+      --line-strong: rgba(20, 20, 19, 0.24);
+      --stage-bg: #181817;
+      --stage-ink: #EEEDE8;
+      --stage-muted: #8E8C86;
+      --stage-accent: #C7B99E;
+      --stage-line: rgba(238, 237, 232, 0.12);
       --ease: cubic-bezier(0.22, 1, 0.36, 1);
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; background: var(--bg); color: var(--text); }
-    body {
-      font-family: 'Figtree', sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      font-size: 16px;
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141413;
+        --bg-alt: #1C1C1A;
+        --ink: #EEEDE8;
+        --ink-2: #A19F99;
+        --ink-3: #706E69;
+        --line: rgba(238, 237, 232, 0.12);
+        --line-strong: rgba(238, 237, 232, 0.24);
+        --stage-bg: #0E0E0D;
+        --stage-ink: #EEEDE8;
+        --stage-muted: #7A7873;
+        --stage-accent: #C7B99E;
+        --stage-line: rgba(238, 237, 232, 0.1);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: "Manrope", system-ui, sans-serif;
+      font-size: 15px;
       line-height: 24px;
       -webkit-font-smoothing: antialiased;
-      overflow-x: hidden;
     }
 
-    code, .mono {
-      font-family: 'Geist Mono', monospace;
-      font-size: 14px;
-      line-height: 20px;
-    }
-
-    .skip-link {
-      position: absolute;
-      left: 16px;
-      top: -64px;
-      background: #FFFFFF;
-      color: var(--ink);
-      padding: 8px 12px;
-      border-radius: 8px;
-      font-size: 14px;
-      font-weight: 600;
-      text-decoration: none;
-      z-index: 100;
-      transition: transform 300ms var(--ease);
-    }
-    .skip-link:focus { top: 16px; outline: 2px solid var(--accent); outline-offset: 2px; }
-
-    /* Floating top navigation */
-    .nav-wrap {
-      position: fixed;
-      top: 16px;
-      left: 0;
-      right: 0;
+    body {
+      min-height: 100vh;
       display: flex;
-      justify-content: center;
-      padding: 0 16px;
-      z-index: 50;
-      pointer-events: none;
+      flex-direction: column;
     }
-    nav.topbar {
-      pointer-events: auto;
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--ink);
+      outline-offset: 2px;
+    }
+
+    .mono {
+      font-family: "Geist Mono", ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    code {
+      font-family: "Geist Mono", ui-monospace, monospace;
+      font-size: 13px;
+    }
+
+    /* Full-width top bar */
+    .topbar {
+      width: 100%;
       display: flex;
       align-items: center;
-      gap: 4px;
-      padding: 4px 8px;
-      border-radius: 9999px;
-      background: rgba(24, 24, 24, 0.78);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border: 1px solid var(--border-strong);
+      justify-content: space-between;
+      padding: 16px 32px;
+      border-bottom: 1px solid var(--line);
     }
+
     .brand {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      padding: 8px 12px;
-      color: var(--text);
-      text-decoration: none;
-      font-size: 14px;
-      line-height: 20px;
+      gap: 10px;
+      font-size: 15px;
       font-weight: 600;
-      border-radius: 9999px;
+      letter-spacing: -0.01em;
     }
-    .nav-links {
+
+    .brand img {
+      width: 20px;
+      height: 20px;
+      border-radius: 4px;
+      display: block;
+    }
+
+    .topbar-right {
       display: flex;
       align-items: center;
-      gap: 4px;
-      list-style: none;
+      gap: 24px;
+      font-size: 13px;
+      color: var(--ink-2);
     }
-    .nav-links a {
-      display: inline-block;
-      padding: 8px 12px;
-      border-radius: 9999px;
-      color: var(--text-2);
-      text-decoration: none;
-      font-size: 14px;
-      line-height: 20px;
-      font-weight: 600;
-      transition: background-color 300ms var(--ease), color 300ms var(--ease);
-    }
-    .nav-links a:hover { background: var(--surface-3); color: #FFFFFF; }
-    .nav-links a.active { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }
-    .nav-links a:focus-visible, .brand:focus-visible, .menu-btn:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
-    }
-    .menu-btn {
-      display: none;
-      background: transparent;
-      border: none;
-      color: var(--text);
-      width: 36px;
-      height: 36px;
-      border-radius: 9999px;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-    }
-    .menu-btn svg line {
-      transition: transform 400ms var(--ease), opacity 300ms var(--ease);
-      transform-origin: center;
-    }
-    .menu-btn[aria-expanded="true"] .l1 { transform: translateY(4px) rotate(45deg); }
-    .menu-btn[aria-expanded="true"] .l2 { opacity: 0; }
-    .menu-btn[aria-expanded="true"] .l3 { transform: translateY(-4px) rotate(-45deg); }
 
-    /* Mobile full height menu */
-    .mobile-drawer {
-      position: fixed;
-      inset: 0;
-      background: rgba(20, 23, 28, 0.94);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      z-index: 45;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      padding: 40px 32px;
-      gap: 16px;
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 400ms var(--ease);
-    }
-    .mobile-drawer.open { opacity: 1; pointer-events: auto; }
-    .mobile-drawer a {
-      color: var(--text);
-      text-decoration: none;
-      font-size: 30px;
-      line-height: 36px;
-      font-weight: 600;
-      opacity: 0;
-      transform: translateY(24px);
-      transition: transform 500ms var(--ease), opacity 500ms var(--ease), color 300ms var(--ease);
-    }
-    .mobile-drawer.open a { opacity: 1; transform: translateY(0); }
-    .mobile-drawer.open a:nth-child(1) { transition-delay: 60ms; }
-    .mobile-drawer.open a:nth-child(2) { transition-delay: 120ms; }
-    .mobile-drawer.open a:nth-child(3) { transition-delay: 180ms; }
-    .mobile-drawer.open a:nth-child(4) { transition-delay: 240ms; }
-    .mobile-drawer.open a:nth-child(5) { transition-delay: 300ms; }
-    .mobile-drawer a:hover { color: var(--accent); }
-
-    /* Container & sections */
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
-    section { padding: 80px 0; }
-
-    /* Hero */
-    .hero { padding-top: 128px; padding-bottom: 64px; text-align: center; }
-    .hero-head { max-width: 720px; margin: 0 auto; }
-    .hero h1 {
-      font-size: 60px;
-      line-height: 1;
-      font-weight: 700;
-      letter-spacing: -0.025em;
-      text-wrap: balance;
-      background: linear-gradient(90deg, #FFFFFF 0%, #9B9B9B 100%);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-      margin-bottom: 24px;
-    }
-    .hero p.sub {
-      max-width: 680px;
-      margin: 0 auto 32px;
-      font-size: 18px;
-      line-height: 28px;
-      color: var(--text-2);
-      text-wrap: pretty;
-    }
-    .cta-row {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 16px;
-      margin-bottom: 48px;
-    }
-    .btn-primary {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      background: #FFFFFF;
+    .topbar-link {
       color: var(--ink);
-      text-decoration: none;
+      font-weight: 500;
+      transition: opacity 200ms var(--ease);
+    }
+
+    .topbar-link:hover {
+      opacity: 0.65;
+    }
+
+    /* Main full-width split hero */
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .hero {
+      width: 100%;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+      border-bottom: 1px solid var(--line);
+      flex: 1;
+    }
+
+    .hero-left {
+      padding: 56px 40px 48px 32px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 36px;
+      border-right: 1px solid var(--line);
+    }
+
+    .ember-mark {
+      width: 52px;
+      height: 52px;
+      border-radius: 10px;
+      display: block;
+      margin-bottom: 28px;
+    }
+
+    .hero-title {
+      margin: 0 0 16px 0;
+      font-size: 40px;
+      line-height: 44px;
+      font-weight: 500;
+      letter-spacing: -0.03em;
+      max-width: 17ch;
+      text-wrap: balance;
+    }
+
+    .hero-copy {
+      margin: 0;
+      max-width: 44ch;
       font-size: 16px;
       line-height: 24px;
-      font-weight: 600;
-      padding: 8px 18px;
-      border-radius: 9999px;
-      border: 1px solid #FFFFFF;
-      transition: transform 300ms var(--ease), background-color 300ms var(--ease);
+      color: var(--ink-2);
+      text-wrap: pretty;
     }
-    .btn-primary:hover { background: #E6E9EF; transform: translateY(-1px); }
-    .btn-primary:active { transform: scale(0.98); }
-    .btn-primary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 
-    .proof-line {
-      font-size: 14px;
-      line-height: 20px;
-      color: var(--muted);
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      gap: 12px;
-    }
-    .proof-line strong { color: var(--text); font-weight: 600; }
-
-    /* Modern OLED TV frame */
-    .tv-rig {
-      max-width: 1000px;
-      margin: 0 auto;
+    /* Run bar */
+    .install-wrap {
       display: flex;
       flex-direction: column;
+      gap: 12px;
+    }
+
+    .install-bar {
+      display: flex;
       align-items: center;
-    }
-    .tv-bezel {
-      position: relative;
-      width: 100%;
-      background: #0B0D11;
-      border: 1px solid #2E3440;
-      border-radius: 16px;
-      padding: 12px 12px 16px;
-      box-shadow: 0 32px 72px rgba(0, 0, 0, 0.65);
-    }
-    .tv-screen {
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px 10px 16px;
+      border: 1px solid var(--line-strong);
       border-radius: 6px;
-      overflow: hidden;
-      background: #000000;
-      border: 1px solid #1C2028;
+      background-color: var(--bg-alt);
     }
-    .tv-screen img {
-      display: block;
-      width: 100%;
-      height: auto;
+
+    .install-cmd {
+      margin: 0;
+      font-size: 13px;
+      line-height: 20px;
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: nowrap;
     }
-    .tv-led {
-      width: 6px;
-      height: 2px;
-      border-radius: 9999px;
-      background: var(--accent);
-      margin: 8px auto -8px;
+
+    .copy-btn {
+      flex-shrink: 0;
+      padding: 6px 12px;
+      border: 1px solid var(--ink);
+      border-radius: 4px;
+      background-color: var(--ink);
+      color: var(--bg);
+      font-family: "Manrope", system-ui, sans-serif;
+      font-size: 13px;
+      line-height: 18px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: opacity 200ms var(--ease), transform 200ms var(--ease);
+    }
+
+    .copy-btn:hover {
       opacity: 0.85;
     }
-    .tv-neck {
-      width: 112px;
-      height: 24px;
-      background: #1C2028;
-      border-left: 1px solid #2B303B;
-      border-right: 1px solid #2B303B;
-    }
-    .tv-base {
-      width: 300px;
-      max-width: 56%;
-      height: 8px;
-      background: #252A34;
-      border: 1px solid #343A46;
-      border-radius: 4px 4px 2px 2px;
-    }
-    .tv-shadow {
-      width: 360px;
-      max-width: 68%;
-      height: 12px;
-      border-radius: 9999px;
-      background: rgba(0, 0, 0, 0.55);
-      filter: blur(8px);
-      margin-top: 2px;
+
+    .copy-btn:active {
+      transform: scale(0.98);
     }
 
-    /* Section headings */
-    .eyebrow {
-      font-size: 12px;
-      line-height: 16px;
-      font-weight: 600;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--accent);
-      margin-bottom: 12px;
-    }
-    h2 {
-      font-size: 36px;
-      line-height: 40px;
-      font-weight: 600;
-      letter-spacing: -0.015em;
-      text-wrap: balance;
-      margin-bottom: 16px;
-      max-width: 680px;
-    }
-    .lead {
-      font-size: 18px;
-      line-height: 28px;
-      color: var(--text-2);
-      text-wrap: pretty;
-      max-width: 680px;
-      margin-bottom: 40px;
-    }
-
-    /* Benchmarks + Benefits */
-    .stats-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 16px;
-      margin-bottom: 32px;
-    }
-    .stat-card {
-      background: var(--surface-1);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px;
-    }
-    .stat-val {
-      font-size: 36px;
-      line-height: 40px;
-      font-weight: 700;
-      color: #FFFFFF;
-      margin-bottom: 8px;
-    }
-    .stat-val.amber { color: var(--accent); }
-    .stat-label { font-size: 14px; line-height: 20px; color: var(--muted); text-wrap: pretty; }
-
-    .benefits-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-    }
-    .card {
-      background: var(--surface-1);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px;
-    }
-    .card-icon {
-      width: 40px;
-      height: 40px;
-      border-radius: 8px;
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      color: var(--accent);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      margin-bottom: 16px;
-    }
-    .card h3 {
-      font-size: 20px;
-      line-height: 28px;
-      font-weight: 600;
-      margin-bottom: 8px;
-      text-wrap: balance;
-    }
-    .card p {
-      font-size: 16px;
-      line-height: 24px;
-      color: var(--text-2);
-      text-wrap: pretty;
-    }
-
-    /* Tagline Reveal Section */
-    .tagline-section {
-      padding: 96px 0;
-    }
-    .tagline-text {
-      max-width: 680px;
-      margin: 0 auto;
-      font-size: 48px;
-      line-height: 1.15;
-      font-weight: 600;
-      letter-spacing: -0.02em;
-      text-align: center;
-      text-wrap: balance;
-    }
-    .tagline-word {
-      display: inline-block;
-      color: var(--text);
-      opacity: 0.28;
-      transition: opacity 500ms var(--ease);
-    }
-    .tagline-word.lit { opacity: 1; }
-
-    /* Interactive Screenshot Showcase */
-    .tabs {
+    .install-meta {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 24px;
-    }
-    .tab-btn {
-      background: var(--surface-2);
-      color: var(--text-2);
-      border: 1px solid var(--border-strong);
-      border-radius: 9999px;
-      padding: 8px 16px;
-      font-family: inherit;
-      font-size: 14px;
-      line-height: 20px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background-color 300ms var(--ease), color 300ms var(--ease), transform 300ms var(--ease);
-    }
-    .tab-btn:hover { background: var(--surface-3); color: #FFFFFF; }
-    .tab-btn:active { transform: scale(0.98); }
-    .tab-btn.active { background: #FFFFFF; color: var(--ink); border-color: #FFFFFF; }
-    .tab-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-    .screen-stage {
-      background: var(--surface-1);
-      border: 1px solid var(--border-strong);
-      border-radius: 16px;
-      padding: 8px;
-    }
-    .screen-stage img {
-      display: block;
-      width: 100%;
-      height: auto;
-      border-radius: 8px;
-      transition: opacity 300ms var(--ease);
-    }
-    .screen-caption {
-      padding: 16px 16px 8px;
-      font-size: 14px;
-      line-height: 20px;
-      color: var(--text-2);
-      text-wrap: pretty;
-    }
-
-    /* Architecture / Quickstart */
-    .steps-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      align-items: center;
       gap: 16px;
-      margin-bottom: 24px;
+      font-size: 13px;
+      line-height: 20px;
+      color: var(--ink-3);
     }
-    .step-num {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 32px;
-      height: 32px;
-      border-radius: 9999px;
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      color: var(--accent);
-      font-size: 14px;
-      font-weight: 600;
-      margin-bottom: 16px;
-    }
-    .manual-box {
-      background: var(--surface-1);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px;
-    }
-    .manual-box summary {
-      cursor: pointer;
-      font-size: 16px;
-      line-height: 24px;
-      font-weight: 600;
-      color: var(--text);
-      list-style: none;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-    .manual-box summary::-webkit-details-marker { display: none; }
-    .doc-list {
-      list-style: none;
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 12px;
-      margin-top: 16px;
-    }
-    .doc-list a {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      border-radius: 8px;
-      padding: 12px 16px;
-      color: var(--text);
-      text-decoration: none;
-      font-size: 14px;
-      font-weight: 500;
-      transition: border-color 300ms var(--ease), background-color 300ms var(--ease);
-    }
-    .doc-list a:hover { border-color: var(--accent); background: var(--surface-3); }
-    .doc-list a span.tag { color: var(--muted); font-size: 12px; text-align: right; }
 
-    /* FAQ */
-    .faq-list {
+    .install-meta a {
+      color: var(--ink);
+      font-weight: 500;
+      border-bottom: 1px solid var(--line-strong);
+      transition: border-color 200ms var(--ease);
+    }
+
+    .install-meta a:hover {
+      border-color: var(--ink);
+    }
+
+    /* Right column: dark preview stage + live benchmarks */
+    .hero-right {
+      background-color: var(--stage-bg);
+      color: var(--stage-ink);
+      padding: 36px 36px 32px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      max-width: 800px;
-    }
-    .faq-item {
-      background: var(--surface-1);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px 24px;
-    }
-    .faq-item summary {
-      cursor: pointer;
-      list-style: none;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      font-size: 16px;
-      line-height: 24px;
-      font-weight: 600;
-      color: var(--text);
-    }
-    .faq-item summary::-webkit-details-marker { display: none; }
-    .faq-item summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
-    .faq-plus {
-      color: var(--muted);
-      flex-shrink: 0;
-      transition: transform 300ms var(--ease), color 300ms var(--ease);
-    }
-    .faq-item[open] .faq-plus { transform: rotate(45deg); color: var(--accent); }
-    .faq-item p {
-      margin-top: 12px;
-      font-size: 16px;
-      line-height: 24px;
-      color: var(--text-2);
-      text-wrap: pretty;
+      justify-content: center;
+      gap: 20px;
     }
 
-    /* Final CTA */
-    .final-cta {
-      background: var(--surface-1);
-      border: 1px solid var(--border-strong);
-      border-radius: 16px;
-      padding: 48px 32px;
-      text-align: center;
-    }
-    .final-cta h2 { margin: 0 auto 12px; }
-    .final-cta p {
-      max-width: 560px;
-      margin: 0 auto 24px;
-      color: var(--text-2);
-      text-wrap: pretty;
-    }
-    .risk-note {
-      margin-top: 16px;
-      font-size: 14px;
-      line-height: 20px;
-      color: var(--muted);
-    }
-
-    /* Footer */
-    footer {
-      border-top: 1px solid var(--border);
-      padding: 40px 0;
-      color: var(--muted);
-      font-size: 14px;
-      line-height: 20px;
-    }
-    .footer-inner {
+    .stage-head {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--stage-line);
+      font-size: 12px;
+      color: var(--stage-muted);
     }
-    .footer-links { display: flex; flex-wrap: wrap; gap: 24px; }
-    .footer-links a { color: var(--text-2); text-decoration: none; transition: color 300ms var(--ease); }
-    .footer-links a:hover { color: #FFFFFF; }
 
-    /* Scroll reveal */
-    .reveal {
-      opacity: 0;
-      transform: translateY(32px);
-      transition: opacity 700ms var(--ease), transform 700ms var(--ease);
+    .stage-label {
+      color: var(--stage-ink);
     }
-    .reveal.in { opacity: 1; transform: translateY(0); }
 
-    @media (max-width: 900px) {
-      .stats-grid { grid-template-columns: repeat(2, 1fr); }
-      .steps-grid { grid-template-columns: 1fr; }
-      .benefits-grid { grid-template-columns: 1fr; }
-      .doc-list { grid-template-columns: 1fr; }
-      .hero h1 { font-size: 48px; }
-      .tagline-text { font-size: 36px; }
+    .screen-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
     }
-    @media (max-width: 680px) {
-      .nav-links { display: none; }
-      .menu-btn { display: inline-flex; }
-      .hero { padding-top: 96px; }
-      .hero h1 { font-size: 36px; line-height: 40px; }
-      .tagline-text { font-size: 30px; line-height: 36px; }
-      section { padding: 64px 0; }
+
+    .screen-tab {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-family: "Geist Mono", ui-monospace, monospace;
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--stage-muted);
+      cursor: pointer;
+      transition: color 200ms var(--ease), border-color 200ms var(--ease), background-color 200ms var(--ease);
     }
+
+    .screen-tab:hover {
+      color: var(--stage-ink);
+    }
+
+    .screen-tab.active {
+      color: var(--stage-ink);
+      border-color: rgba(238, 237, 232, 0.22);
+      background-color: rgba(238, 237, 232, 0.06);
+    }
+
+    .screen-tab:focus-visible {
+      outline: 2px solid var(--stage-accent);
+      outline-offset: 2px;
+    }
+
+    .screen-frame {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--stage-line);
+      background-color: #0B0D11;
+    }
+
+    .screen-frame img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transition: opacity 220ms var(--ease);
+    }
+
+    .bench-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      line-height: 24px;
+    }
+
+    .bench-table td {
+      padding: 3px 0;
+      border-top: 1px solid var(--stage-line);
+    }
+
+    .bench-table tr:first-child td {
+      border-top: none;
+    }
+
+    .bench-val {
+      text-align: right;
+      padding-right: 20px;
+      color: var(--stage-accent);
+      white-space: nowrap;
+    }
+
+    .bench-note {
+      color: var(--stage-muted);
+      text-align: right;
+    }
+
+    /* Full-width 3-column summary strip */
+    .strip {
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-bottom: 1px solid var(--line);
+    }
+
+    .strip-col {
+      padding: 28px 32px;
+      border-right: 1px solid var(--line);
+    }
+
+    .strip-col:last-child {
+      border-right: none;
+    }
+
+    .strip-label {
+      margin: 0 0 12px 0;
+      font-size: 13px;
+      line-height: 20px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .strip-text {
+      margin: 0;
+      font-size: 14px;
+      line-height: 22px;
+      color: var(--ink-2);
+    }
+
+    .strip-text a {
+      color: var(--ink);
+      font-weight: 500;
+      border-bottom: 1px solid var(--line-strong);
+      transition: border-color 200ms var(--ease);
+    }
+
+    .strip-text a:hover {
+      border-color: var(--ink);
+    }
+
+    .crate-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px 16px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      font-size: 13px;
+      line-height: 22px;
+      color: var(--ink-2);
+    }
+
+    .crate-grid strong {
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    /* Full-width footer */
+    .footer {
+      width: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 32px;
+      font-size: 13px;
+      line-height: 20px;
+      color: var(--ink-3);
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 20px;
+    }
+
+    .footer-links a {
+      color: var(--ink-2);
+      transition: color 200ms var(--ease);
+    }
+
+    .footer-links a:hover {
+      color: var(--ink);
+    }
+
+    @media (max-width: 960px) {
+      .topbar,
+      .footer {
+        padding: 16px 20px;
+      }
+
+      .hero {
+        grid-template-columns: 1fr;
+      }
+
+      .hero-left {
+        padding: 36px 20px;
+        border-right: none;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .hero-title {
+        font-size: 32px;
+        line-height: 36px;
+      }
+
+      .hero-right {
+        padding: 28px 20px;
+      }
+
+      .strip {
+        grid-template-columns: 1fr;
+      }
+
+      .strip-col {
+        padding: 24px 20px;
+        border-right: none;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .strip-col:last-child {
+        border-bottom: none;
+      }
+
+      .topbar-meta {
+        display: none;
+      }
+    }
+
     @media (prefers-reduced-motion: reduce) {
-      html { scroll-behavior: auto; }
-      .reveal, .tagline-word, .mobile-drawer a {
-        transition: opacity 300ms ease;
-        transform: none !important;
+      .screen-frame img {
+        transition: none;
       }
     }
   </style>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
-
-  <header class="nav-wrap">
-    <nav class="topbar" aria-label="Primary">
-      <a class="brand" href="#top"><img src="favicon.svg" alt="" width="22" height="22" style="display:block;border-radius:6px">Ember</a>
-      <ul class="nav-links">
-        <li><a href="#why" data-nav="why">Performance</a></li>
-        <li><a href="#screens" data-nav="screens">Screens</a></li>
-        <li><a href="#architecture" data-nav="architecture">Architecture</a></li>
-        <li><a href="#faq" data-nav="faq">FAQ</a></li>
-        <li><a href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener">GitHub</a></li>
-      </ul>
-      <button class="menu-btn" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-drawer">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-          <line class="l1" x1="4" y1="7" x2="20" y2="7"/>
-          <line class="l2" x1="4" y1="12" x2="20" y2="12"/>
-          <line class="l3" x1="4" y1="17" x2="20" y2="17"/>
-        </svg>
-      </button>
-    </nav>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Ember">
+      <img src="./favicon.svg" alt="" width="20" height="20">
+      <span>ember</span>
+    </a>
+    <div class="topbar-right">
+      <span class="topbar-meta mono">Rust · Orange Pi 3 LTS · webOS · MIT</span>
+      <a class="topbar-link" href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+    </div>
   </header>
 
-  <div id="mobile-drawer" class="mobile-drawer" aria-hidden="true">
-    <a href="#why">Performance</a>
-    <a href="#screens">Screens</a>
-    <a href="#architecture">Architecture</a>
-    <a href="#faq">FAQ</a>
-    <a href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener">GitHub</a>
-  </div>
-
-  <main id="main">
-    <!-- Hero -->
-    <section id="top" class="hero">
-      <div class="wrap">
-        <div class="hero-head">
-          <h1>A native Rust media center<br>built for small hardware</h1>
-          <p class="sub">Ember replaces Kodi, Electron, and browser shells with a single Rust binary — custom batched GLES2 UI, zero-copy DRM hardware video, and a LAN companion app for LG webOS TVs.</p>
-          <div class="cta-row">
-            <a class="btn-primary" href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.11.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.67.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
-              Explore on GitHub
-            </a>
-            <div class="proof-line">
-              <span><strong>0.16% idle CPU</strong> on Orange Pi 3 LTS</span>
-              <span>·</span>
-              <span><strong>~54 MB</strong> RSS</span>
-              <span>·</span>
-              <span>MIT License</span>
-            </div>
-          </div>
+  <main>
+    <section class="hero">
+      <div class="hero-left">
+        <div>
+          <img class="ember-mark" src="./favicon.svg" alt="Ember mark" width="52" height="52">
+          <h1 class="hero-title">A native Rust media center for small hardware</h1>
+          <p class="hero-copy">
+            Built for an Orange Pi 3 LTS and a projector. Custom batched GLES2 UI, zero-copy DRM hardware video via libmpv, and a vanilla LG webOS companion app.
+          </p>
         </div>
-        <div class="tv-rig">
-          <div class="tv-bezel">
-            <div class="tv-screen">
-              <img src="screenshots/home.jpg" alt="Ember Home screen showing No Time to Die Spotlight carousel and Continue watching row with F1, The Batman, The Dark Knight, and Predator Badlands" width="1280" height="720">
-            </div>
-            <div class="tv-led" aria-hidden="true"></div>
+
+        <div class="install-wrap">
+          <div class="install-bar">
+            <code class="install-cmd mono" id="install-cmd">cargo run --release -- --sample</code>
+            <button class="copy-btn" type="button" id="copy-btn">Copy</button>
           </div>
-          <div class="tv-neck" aria-hidden="true"></div>
-          <div class="tv-base" aria-hidden="true"></div>
-          <div class="tv-shadow" aria-hidden="true"></div>
+          <div class="install-meta">
+            <span>Linux desktop sample · no server needed</span>
+            <a href="https://github.com/guzhane/ember-native/blob/main/SPEC.md" target="_blank" rel="noopener noreferrer">Read spec</a>
+            <a href="https://github.com/guzhane/ember-native/blob/main/docs/phase0-pi.md" target="_blank" rel="noopener noreferrer">Pi notes</a>
+            <a href="https://github.com/guzhane/ember-native/blob/main/docs/webos.md" target="_blank" rel="noopener noreferrer">webOS app</a>
+          </div>
         </div>
       </div>
-    </section>
 
-    <!-- Performance -->
-    <section id="why" class="reveal">
-      <div class="wrap">
-        <p class="eyebrow">Performance</p>
-        <h2>Theater-grade UI without the runtime overhead</h2>
-        <p class="lead">Measured on an Orange Pi 3 LTS (Allwinner H6, 2 GB RAM) running Armbian with lean LLVM-free Mesa. No window compositor, no Python runtime, and no browser engine.</p>
-
-        <div class="stats-grid">
-          <div class="stat-card">
-            <div class="stat-val amber">0.16%</div>
-            <p class="stat-label">Home idle CPU on Orange Pi 3 LTS (0.80–0.97% while Spotlight cycles)</p>
-          </div>
-          <div class="stat-card">
-            <div class="stat-val">54 MB</div>
-            <p class="stat-label">Resident memory (RSS) with custom LLVM-free Mesa build</p>
-          </div>
-          <div class="stat-card">
-            <div class="stat-val">&le; 6 ms</div>
-            <p class="stat-label">Instant catalog search via local SQLite FTS (&le; 1 ms Info lookup)</p>
-          </div>
-          <div class="stat-card">
-            <div class="stat-val">5.2 s</div>
-            <p class="stat-label">Boot to first frame after kernel start with native DRM splash</p>
+      <div class="hero-right" aria-label="Ember screens and Orange Pi 3 LTS measurements">
+        <div class="stage-head mono">
+          <span class="stage-label" id="stage-label">ember-app · home</span>
+          <div class="screen-tabs" role="tablist" aria-label="Ember screens">
+            <button class="screen-tab active" type="button" role="tab" aria-selected="true" data-img="./screenshots/home.jpg" data-label="ember-app · home" data-alt="Ember Home screen with Spotlight carousel and Continue watching">home</button>
+            <button class="screen-tab" type="button" role="tab" aria-selected="false" data-img="./screenshots/library.jpg" data-label="ember-app · library" data-alt="Ember 8-column Library poster wall">library</button>
+            <button class="screen-tab" type="button" role="tab" aria-selected="false" data-img="./screenshots/info-movie.jpg" data-label="ember-app · info" data-alt="Ember Movie Info screen with ratings, codecs, and cast">info</button>
+            <button class="screen-tab" type="button" role="tab" aria-selected="false" data-img="./screenshots/osd-episode.jpg" data-label="ember-app · osd" data-alt="Ember libmpv playback OSD">osd</button>
+            <button class="screen-tab" type="button" role="tab" aria-selected="false" data-img="./screenshots/settings.jpg" data-label="ember-app · settings" data-alt="Ember Settings screen">settings</button>
           </div>
         </div>
 
-        <div class="benefits-grid">
-          <article class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 256 256" fill="currentColor"><path d="M215.79,118.17a8,8,0,0,0-5-5.66L153.18,90.9l14.66-73.33a8,8,0,0,0-13.69-7l-112,120a8,8,0,0,0,3,13l57.63,21.61L88.16,238.43a8,8,0,0,0,13.69,7l112-120A8,8,0,0,0,215.79,118.17ZM109.37,214l10.47-52.38a8,8,0,0,0-5-9.06L62,132.71l84.62-90.66L136.16,94.43a8,8,0,0,0,5,9.06l52.8,19.8Z"/></svg>
-            </div>
-            <h3>Custom batched GLES2 renderer</h3>
-            <p><code class="mono">ember-render</code> draws rounded rects, focus rings, gradients, Figtree glyph atlases, and LRU-cached textures directly to DRM/KMS at 60 fps (~10–14 ms GPU frame time).</p>
-          </article>
-          <article class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 256 256" fill="currentColor"><path d="M240,128a15.74,15.74,0,0,1-7.6,13.51L88.32,229.65a16,16,0,0,1-16.2.3A15.86,15.86,0,0,1,64,216.13V39.87a15.86,15.86,0,0,1,8.12-13.82,16,16,0,0,1,16.2.3L232.4,114.49A15.74,15.74,0,0,1,240,128ZM80,215.94l144-87.94L80,40.06Z"/></svg>
-            </div>
-            <h3>Zero-copy DRM Direct-to-Plane video</h3>
-            <p><code class="mono">ember-player</code> embeds <code class="mono">libmpv</code> with V4L2-request hardware decode on a dedicated DRM overlay plane underneath the UI, with HDMI audio passthrough and clean stop-on-back.</p>
-          </article>
-          <article class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24C74.17,24,32,48.6,32,80v96c0,31.4,42.17,56,96,56s96-24.6,96-56V80C224,48.6,181.83,24,128,24Zm0,16c45.18,0,80,18.23,80,40s-34.82,40-80,40S48,101.77,48,80,82.82,40,128,40Zm0,176c-45.18,0-80-18.23-80-40V145.67c17.34,13.68,46.63,22.33,80,22.33s62.66-8.65,80-22.33V176C208,197.77,173.18,216,128,216Zm0-64c-45.18,0-80-18.23-80-40V103.67c17.34,13.68,46.63,22.33,80,22.33s62.66-8.65,80-22.33V112C208,133.77,173.18,152,128,152Z"/></svg>
-            </div>
-            <h3>Offline-first SQLite &amp; multi-source sync</h3>
-            <p><code class="mono">ember-data</code> syncs Jellyfin, Xtream Codes VOD &amp; Live TV (with EPG), Trakt, MDBList ratings, and one-click Bazarr + OpenSubtitles search in the background so browsing never blocks.</p>
-          </article>
-          <article class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 256 256" fill="currentColor"><path d="M208,40H48A24,24,0,0,0,24,64V176a24,24,0,0,0,24,24H208a24,24,0,0,0,24-24V64A24,24,0,0,0,208,40Zm8,136a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V64a8,8,0,0,1,8-8H208a8,8,0,0,1,8,8Zm-48,48a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,224Z"/></svg>
-            </div>
-            <h3>Pi appliance + LG webOS companion</h3>
-            <p>Drives a projector directly via evdev + HDMI-CEC remotes and ALSA Felt tap sounds, while <code class="mono">ember-web</code> serves the same library over LAN to a zero-dependency LG webOS TV app.</p>
-          </article>
+        <div class="screen-frame">
+          <img id="stage-img" src="./screenshots/home.jpg" alt="Ember Home screen with Spotlight carousel and Continue watching" width="1280" height="720">
         </div>
+
+        <table class="bench-table mono" aria-label="Measured on Orange Pi 3 LTS">
+          <tbody>
+            <tr>
+              <td>Home idle CPU</td>
+              <td class="bench-val">0.16%</td>
+              <td class="bench-note">0.80–0.97% spotlight</td>
+            </tr>
+            <tr>
+              <td>Resident memory</td>
+              <td class="bench-val">~54 MB</td>
+              <td class="bench-note">lean LLVM-free Mesa</td>
+            </tr>
+            <tr>
+              <td>Search / Info</td>
+              <td class="bench-val">&le; 6 ms</td>
+              <td class="bench-note">&le; 1 ms SQLite lookup</td>
+            </tr>
+            <tr>
+              <td>Boot to first frame</td>
+              <td class="bench-val">5.2 s</td>
+              <td class="bench-note">60 fps · DRM/GLES2</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
-    <!-- Tagline Reveal Section -->
-    <section class="tagline-section" aria-label="Core philosophy">
-      <div class="wrap">
-        <p id="tagline-reveal" class="tagline-text">Your media box should feel quiet, immediate, and built for the screen in front of you.</p>
+    <section class="strip" aria-label="Overview">
+      <div class="strip-col">
+        <h2 class="strip-label">What it runs</h2>
+        <p class="strip-text">
+          A single native Rust binary straight on DRM/KMS — no Kodi, no compositor, no browser. Syncs Jellyfin, Xtream VOD &amp; Live TV, Trakt, MDBList, and Bazarr into SQLite, plays 1080p on a hardware overlay plane, and serves an LG webOS TV app over LAN.
+        </p>
       </div>
-    </section>
 
-    <!-- Interactive Screenshot Tour -->
-    <section id="screens" class="reveal">
-      <div class="wrap">
-        <p class="eyebrow">Tour</p>
-        <h2>Every screen designed for a TV remote</h2>
-        <p class="lead">One focused item per screen, whole poster rows, calm dark slate surfaces, and Figtree typography rendered natively in GLES2 for living room distance.</p>
-
-        <div class="tabs" role="tablist" aria-label="Ember screens">
-          <button class="tab-btn active" role="tab" aria-selected="true" data-img="screenshots/home.jpg" data-alt="Ember Home screen with No Time to Die Spotlight and Continue watching" data-cap="Home combines a quiet Spotlight carousel with Continue watching, My List, and synced library shelves.">Home</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-img="screenshots/library.jpg" data-alt="Ember 8 column Library poster wall with Movies and Shows tabs" data-cap="Eight-column poster wall with Movies and Shows tabs, subtle watched indicators, and an amber focus ring.">Library wall</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-img="screenshots/info-movie.jpg" data-alt="F1 movie Info page with clearlogo, ratings, file metadata, and 9 cast headshots" data-cap="Movie Info opens in under 1 ms from SQLite with clearlogos, MDBList ratings, codec badges, My List, and cast.">Movie Info</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-img="screenshots/info-show-cast.jpg" data-alt="Widow's Bay TV show Info page showing the Cast tab and 6 actor headshots" data-cap="TV show Info keeps seasons and episodes one click away and swaps cleanly into Cast when focused.">Show Cast</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-img="screenshots/home-mylist.jpg" data-alt="Home scrolled down showing Because you watched and local My List row" data-cap="Local SQLite My List works across Jellyfin and VOD sources with instant updates and zero network lag.">My List</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-img="screenshots/osd-episode.jpg" data-alt="Ember minimal player OSD on F1 with Pause, Stop, Audio, Subtitles, and Chapters" data-cap="Minimal libmpv playback OSD groups Pause and Stop beside Audio, Subtitles (with Bazarr search), and Chapters.">Player OSD</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-img="screenshots/osd-audio-picker.jpg" data-alt="Ember fast Audio track picker dialog" data-cap="Native audio and subtitle picker switches libmpv tracks live with readable language labels and an instant Off toggle.">Track picker</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-img="screenshots/settings.jpg" data-alt="Minimal Ember Settings window" data-cap="Clean Settings exposes HDMI audio output modes, Spotlight cycle, sync status, system info, and Pi power controls.">Settings</button>
-        </div>
-
-        <div class="screen-stage">
-          <img id="stage-img" src="screenshots/home.jpg" alt="Ember Home screen with No Time to Die Spotlight and Continue watching" width="1280" height="720">
-          <p id="stage-cap" class="screen-caption">Home combines a quiet Spotlight carousel with Continue watching, My List, and synced library shelves.</p>
-        </div>
+      <div class="strip-col">
+        <h2 class="strip-label">Workspace</h2>
+        <ul class="crate-grid mono">
+          <li><strong>ember-render</strong> · GLES2</li>
+          <li><strong>ember-player</strong> · libmpv</li>
+          <li><strong>ember-ui</strong> · 8 screens</li>
+          <li><strong>ember-data</strong> · SQLite</li>
+          <li><strong>ember-input</strong> · CEC/evdev</li>
+          <li><strong>ember-sfx</strong> · ALSA tap</li>
+          <li><strong>ember-splash</strong> · boot</li>
+          <li><strong>ember-web</strong> · webOS API</li>
+        </ul>
       </div>
-    </section>
 
-    <!-- Architecture & Quickstart -->
-    <section id="architecture" class="reveal">
-      <div class="wrap">
-        <p class="eyebrow">Architecture</p>
-        <h2>Ten focused Rust crates, zero framework bloat</h2>
-        <p class="lead">Built as a personal living-room appliance and open-source reference for native TV interfaces. Try it on any Linux desktop in sample mode, or dig into the Pi hardware notes.</p>
-
-        <div class="steps-grid">
-          <article class="card">
-            <div class="step-num">1</div>
-            <h3>Run it on desktop</h3>
-            <p>Run <code class="mono">cargo run --release -- --sample</code> to launch the full 1080p UI with built-in sample data — no Jellyfin server, config file, or Orange Pi needed.</p>
-          </article>
-          <article class="card">
-            <div class="step-num">2</div>
-            <h3>Inspect the workspace</h3>
-            <p>Clean crate boundaries across <code class="mono">ember-render</code> (GLES2), <code class="mono">ember-ui</code> (screens), <code class="mono">ember-player</code> (libmpv + DRM), <code class="mono">ember-data</code> (SQLite), <code class="mono">ember-input</code> (evdev + CEC), and <code class="mono">ember-web</code>.</p>
-          </article>
-          <article class="card">
-            <div class="step-num">3</div>
-            <h3>Read the Pi &amp; webOS notes</h3>
-            <p>Cross-build scripts in <code class="mono">tools/</code> and deep writeups in <code class="mono">docs/</code> document Allwinner H6 V4L2-request decode, lean Mesa (-48 MB RSS), eMMC boot trimming, and webOS <code class="mono">.ipk</code> packaging.</p>
-          </article>
-        </div>
-
-        <details class="manual-box" open>
-          <summary>
-            <span>Key engineering docs in the repository</span>
-            <span class="mono" style="color:var(--muted)">10 crates + webOS</span>
-          </summary>
-          <ul class="doc-list">
-            <li><a href="https://github.com/guzhane/ember-native/blob/main/SPEC.md" target="_blank" rel="noopener"><span>SPEC.md</span><span class="tag">Architecture &amp; design tokens</span></a></li>
-            <li><a href="https://github.com/guzhane/ember-native/blob/main/docs/phase0-pi.md" target="_blank" rel="noopener"><span>docs/phase0-pi.md</span><span class="tag">H6 V4L2-request &amp; DRM planes</span></a></li>
-            <li><a href="https://github.com/guzhane/ember-native/blob/main/docs/pi-mesa.md" target="_blank" rel="noopener"><span>docs/pi-mesa.md</span><span class="tag">Lean LLVM-free Mesa (-48 MB)</span></a></li>
-            <li><a href="https://github.com/guzhane/ember-native/blob/main/docs/pi-boot.md" target="_blank" rel="noopener"><span>docs/pi-boot.md</span><span class="tag">5s boot &amp; systemd appliance</span></a></li>
-            <li><a href="https://github.com/guzhane/ember-native/blob/main/docs/audio-passthrough.md" target="_blank" rel="noopener"><span>docs/audio-passthrough.md</span><span class="tag">HDMI audio on Linux 6.18</span></a></li>
-            <li><a href="https://github.com/guzhane/ember-native/blob/main/docs/webos.md" target="_blank" rel="noopener"><span>docs/webos.md</span><span class="tag">LAN API &amp; LG webOS TV app</span></a></li>
-          </ul>
-        </details>
-      </div>
-    </section>
-
-    <!-- FAQ -->
-    <section id="faq" class="reveal">
-      <div class="wrap">
-        <p class="eyebrow">FAQ</p>
-        <h2>Common questions</h2>
-        <p class="lead">Context on how Ember is built, what it runs on, and how to explore the codebase.</p>
-
-        <div class="faq-list">
-          <details class="faq-item">
-            <summary>
-              <span>Is Ember a turnkey consumer app or a reference project?</span>
-              <svg class="faq-plus" width="18" height="18" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></svg>
-            </summary>
-            <p>Ember runs daily at home on an Orange Pi 3 LTS (connected to a projector) and an LG webOS TV. It is shared publicly primarily as a real-world reference implementation for native Rust TV UIs, DRM/KMS rendering, and low-power SBC appliances rather than a packaged consumer release.</p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>Why build a custom GLES2 renderer instead of using Kodi or a browser?</span>
-              <svg class="faq-plus" width="18" height="18" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></svg>
-            </summary>
-            <p>Ember actually started as a minimal Kodi skin, which still sat around ~19% idle CPU on an Orange Pi 3 LTS due to Kodi's main loop. Rewriting the client natively in Rust directly on DRM/KMS + GLES2 dropped idle CPU to 0.16%, resident memory to ~54 MB, and Info/search latency to single-digit milliseconds.</p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>How does hardware video playback work on the Orange Pi 3 LTS?</span>
-              <svg class="faq-plus" width="18" height="18" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></svg>
-            </summary>
-            <p><code class="mono">ember-player</code> drives <code class="mono">libmpv</code> with V4L2-request hardware decoding and zero-copy DRM Direct-to-Plane output (<code class="mono">v4l2request-overlay</code>), scanning decoded frames onto a dedicated hardware video plane underneath the GLES2 UI plane.</p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>What is the LG webOS companion app?</span>
-              <svg class="faq-plus" width="18" height="18" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></svg>
-            </summary>
-            <p>The <code class="mono">ember-web</code> crate runs alongside Ember on the Pi and exposes the synced SQLite library, artwork, streams, and subtitle search over LAN. The <code class="mono">webos/</code> directory is a zero-dependency vanilla HTML/CSS/JS TV app packaged as an <code class="mono">.ipk</code> for LG webOS TVs.</p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>Can I try it on a regular Linux desktop?</span>
-              <svg class="faq-plus" width="18" height="18" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></svg>
-            </summary>
-            <p>Yes. With Rust and system <code class="mono">libmpv</code> / <code class="mono">libsqlite3</code> / <code class="mono">libasound2</code> dev libraries installed, <code class="mono">cargo run --release -- --sample</code> opens a desktop window on sample data, and <code class="mono">--shot home.png</code> renders single 1920&times;1080 frames offscreen.</p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span>Does Ember collect any data or telemetry?</span>
-              <svg class="faq-plus" width="18" height="18" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></svg>
-            </summary>
-            <p>None. Everything runs locally on your hardware. Outbound requests happen only to services you explicitly configure in <code class="mono">~/.config/ember/config.toml</code>.</p>
-          </details>
-        </div>
-      </div>
-    </section>
-
-    <!-- Final CTA -->
-    <section class="reveal">
-      <div class="wrap">
-        <div class="final-cta">
-          <h2>Read the code, run the sample, steal the ideas</h2>
-          <p>Explore the 10-crate Rust workspace, DRM hardware decode writeups, lean Mesa build scripts, and webOS companion app on GitHub.</p>
-          <a class="btn-primary" href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.11.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.67.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
-            View on GitHub
-          </a>
-          <p class="risk-note">Open source under MIT · Zero telemetry · Desktop sample mode included.</p>
-        </div>
+      <div class="strip-col">
+        <h2 class="strip-label">Engineering notes</h2>
+        <p class="strip-text">
+          Shared as a working reference implementation. See the writeups on <a href="https://github.com/guzhane/ember-native/blob/main/docs/phase0-pi.md" target="_blank" rel="noopener noreferrer">H6 V4L2-request</a>, <a href="https://github.com/guzhane/ember-native/blob/main/docs/pi-mesa.md" target="_blank" rel="noopener noreferrer">lean Mesa (-48 MB)</a>, <a href="https://github.com/guzhane/ember-native/blob/main/docs/pi-boot.md" target="_blank" rel="noopener noreferrer">5s boot trimming</a>, and <a href="https://github.com/guzhane/ember-native/blob/main/docs/audio-passthrough.md" target="_blank" rel="noopener noreferrer">HDMI passthrough</a>.
+        </p>
       </div>
     </section>
   </main>
 
-  <footer>
-    <div class="wrap footer-inner">
-      <span>Ember · Native Rust Media Center</span>
-      <div class="footer-links">
-        <a href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/guzhane/ember-native/blob/main/SPEC.md" target="_blank" rel="noopener">Specification</a>
-        <a href="https://github.com/guzhane/ember-native/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
-        <a href="#faq">Privacy: zero tracking or cookies</a>
-      </div>
+  <footer class="footer">
+    <span>Personal living-room appliance &amp; reference implementation · Orange Pi 3 LTS + LG webOS</span>
+    <div class="footer-links">
+      <a href="https://github.com/guzhane/ember-native" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://github.com/guzhane/ember-native/blob/main/SPEC.md" target="_blank" rel="noopener noreferrer">Spec</a>
+      <a href="https://github.com/guzhane/ember-native/blob/main/docs/webos.md" target="_blank" rel="noopener noreferrer">webOS</a>
+      <a href="https://github.com/guzhane/ember-native/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT</a>
     </div>
   </footer>
 
   <script>
-    // Mobile drawer toggle
-    const menuBtn = document.querySelector('.menu-btn');
-    const drawer = document.getElementById('mobile-drawer');
-    function setDrawer(open) {
-      menuBtn.setAttribute('aria-expanded', String(open));
-      drawer.setAttribute('aria-hidden', String(!open));
-      drawer.classList.toggle('open', open);
-    }
-    menuBtn.addEventListener('click', () => setDrawer(!drawer.classList.contains('open')));
-    drawer.querySelectorAll('a').forEach(a => a.addEventListener('click', () => setDrawer(false)));
+    const copyBtn = document.getElementById('copy-btn');
+    const installCmd = document.getElementById('install-cmd');
+    let resetTimer = null;
 
-    // Screenshot tab switcher
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(installCmd.textContent.trim());
+        copyBtn.textContent = 'Copied';
+      } catch {
+        copyBtn.textContent = 'Select text';
+      }
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+      }, 1800);
+    });
+
     const stageImg = document.getElementById('stage-img');
-    const stageCap = document.getElementById('stage-cap');
-    document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab-btn').forEach(b => {
-          b.classList.remove('active');
-          b.setAttribute('aria-selected', 'false');
+    const stageLabel = document.getElementById('stage-label');
+    const tabs = document.querySelectorAll('.screen-tab');
+
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        tabs.forEach((t) => {
+          t.classList.remove('active');
+          t.setAttribute('aria-selected', 'false');
         });
-        btn.classList.add('active');
-        btn.setAttribute('aria-selected', 'true');
+        tab.classList.add('active');
+        tab.setAttribute('aria-selected', 'true');
         stageImg.style.opacity = '0.35';
         setTimeout(() => {
-          stageImg.src = btn.dataset.img;
-          stageImg.alt = btn.dataset.alt;
-          stageCap.textContent = btn.dataset.cap;
+          stageImg.src = tab.dataset.img;
+          stageImg.alt = tab.dataset.alt;
+          stageLabel.textContent = tab.dataset.label;
           stageImg.style.opacity = '1';
-        }, 120);
+        }, 100);
       });
     });
-
-    // Section scroll reveals (once) + active nav indicator
-    const revealObs = new IntersectionObserver((entries) => {
-      entries.forEach(e => {
-        if (e.isIntersecting) {
-          e.target.classList.add('in');
-          revealObs.unobserve(e.target);
-        }
-      });
-    }, { threshold: 0.12 });
-    document.querySelectorAll('.reveal').forEach(el => revealObs.observe(el));
-
-    const navLinks = document.querySelectorAll('.nav-links a[data-nav]');
-    const navObs = new IntersectionObserver((entries) => {
-      entries.forEach(e => {
-        if (e.isIntersecting) {
-          navLinks.forEach(a => a.classList.toggle('active', a.dataset.nav === e.target.id));
-        }
-      });
-    }, { rootMargin: '-40% 0px -50% 0px' });
-    ['why', 'screens', 'architecture', 'faq'].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) navObs.observe(el);
-    });
-
-    // Word-by-word Tagline Reveal (rAF throttled)
-    const taglineEl = document.getElementById('tagline-reveal');
-    const words = taglineEl.textContent.trim().split(/\s+/);
-    taglineEl.innerHTML = words.map(w => `<span class="tagline-word">${w}</span>`).join(' ');
-    const wordEls = Array.from(taglineEl.querySelectorAll('.tagline-word'));
-    let ticking = false;
-    function updateTagline() {
-      ticking = false;
-      const rect = taglineEl.getBoundingClientRect();
-      const vh = window.innerHeight || 800;
-      const start = vh * 0.82;
-      const end = vh * 0.28;
-      const progress = Math.max(0, Math.min(1, (start - rect.top) / (start - end)));
-      const litCount = Math.round(progress * wordEls.length);
-      wordEls.forEach((el, i) => el.classList.toggle('lit', i < litCount));
-    }
-    window.addEventListener('scroll', () => {
-      if (!ticking) {
-        ticking = true;
-        requestAnimationFrame(updateTagline);
-      }
-    }, { passive: true });
-    updateTagline();
   </script>
 </body>
 </html>
