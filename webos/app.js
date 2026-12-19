@@ -40,6 +40,22 @@
 
   var KB_ACTION_IDS = ['space', 'delete', 'clear', 'done'];
 
+  /* Profiles + PIN pad + Up-next (docs/specs/profiles-autoplay/spec.md) */
+  var STORAGE_PROFILE_KEY = 'ember_profile_id';
+  var PROFILES_TIMEOUT_MS = 6000;
+  var AVATAR_PALETTE = ['#F5B83D', '#E5484D', '#3E9BF5', '#46A758', '#8E4EC6', '#F76B15', '#12A594', '#D6409F'];
+  var PIN_LEN = 4;
+  var PIN_SHAKE_MS = 420;
+  var PIN_GRID = [
+    ['1', '2', '3'],
+    ['4', '5', '6'],
+    ['7', '8', '9'],
+    ['del', '0', 'ok']
+  ];
+  var UP_NEXT_LEAD_SECS = 30;
+  var UP_NEXT_COUNTDOWN_SECS = 10;
+  var UP_NEXT_MIN_DURATION_SECS = 120;
+
   /* ========================================================================
      DOM REFERENCES
      ======================================================================== */
@@ -52,6 +68,8 @@
   var elKbOverlay = document.getElementById('keyboard-overlay');
   var elSettingsOverlay = document.getElementById('settings-overlay');
   var elToast = document.getElementById('toast');
+  var elProfilesOverlay = document.getElementById('profiles-overlay');
+  var elPinOverlay = document.getElementById('pinpad-overlay');
 
   var elPlayerRoot = document.getElementById('player-root');
   var elVideo = (window.EmberPlatform && window.EmberPlatform.createVideo) ? window.EmberPlatform.createVideo(document.getElementById('video-el')) : document.getElementById('video-el');
@@ -74,6 +92,7 @@
   var elOsdActions = document.getElementById('osd-actions');
   var elOsdSeekHint = document.getElementById('osd-seek-hint');
   var elPlayerToast = document.getElementById('player-toast');
+  var elUpNext = document.getElementById('upnext-card');
 
   /* ========================================================================
      APPLICATION STATE
@@ -81,7 +100,7 @@
   var state = {
     apiBase: '',
     connected: null,
-    layer: 'page', /* 'page' | 'nav' | 'info' | 'modal' | 'keyboard' | 'settings' | 'player' */
+    layer: 'page', /* 'page' | 'nav' | 'info' | 'modal' | 'keyboard' | 'settings' | 'player' | 'profiles' | 'pinpad' */
     page: 'home',  /* 'home' | 'jellyfin' | 'trex' | 'live' */
     navIndex: 0,
     activeXhr: null,
@@ -176,8 +195,36 @@
       onSelect: null
     },
 
+    profiles: {
+      supported: false, /* server has /api/profiles */
+      bootFailed: false, /* last GET /api/profiles could not reach the server */
+      booting: false,
+      handlingStale: false,
+      list: [],
+      activeId: null,
+      idx: 0,
+      gate: false,      /* startup / stale-id gate: Back does nothing */
+      returnLayer: 'page'
+    },
+
+    pin: {
+      purpose: 'unlock', /* 'unlock' | 'set' | 'change' | 'remove' */
+      stage: 'current',  /* 'current' | 'new' | 'confirm' */
+      profile: null,
+      digits: '',
+      current: '',
+      fresh: '',
+      message: '',
+      awaiting: false,
+      row: 0,
+      col: 0,
+      returnLayer: 'profiles',
+      shakeTimer: null,
+      onDone: null
+    },
+
     kb: {
-      mode: 'search', /* 'search' | 'url' */
+      mode: 'search', /* 'search' | 'url' | 'name' */
       title: '',
       placeholder: 'Movies and shows',
       doneLabel: 'Done',
@@ -189,7 +236,8 @@
     },
 
     settings: {
-      level: 'root', /* 'root' | 'info' */
+      level: 'root', /* 'root' | 'info' | 'subtitles' | 'profile' | 'confirmDelete' */
+      rows: [],
       idx: 0,
       parentIdx: 0,
       returnLayer: 'page',
@@ -224,7 +272,14 @@
       selectedSubIdx: -1,
       findingSubtitles: false,
       errorState: false,
-      errorBtnIdx: 0
+      errorBtnIdx: 0,
+      upnext: {
+        visible: false,
+        cancelled: false, /* Cancel: hidden for the rest of this episode */
+        countdown: 0,
+        timer: null,
+        focus: 0 /* 0 Play now, 1 Cancel */
+      }
     }
   };
 
@@ -420,15 +475,35 @@
   /* ========================================================================
      NETWORK HELPER (XHR)
      ======================================================================== */
+  /* Every /api/ call except /api/profiles* carries the active profile (a query
+     parameter, not a header: no CORS preflight, older servers ignore it). */
+  function withProfileParam(path) {
+    var pid = state.profiles.activeId;
+    if (pid === null || pid === undefined || !state.profiles.supported) return path;
+    if (path.indexOf('/api/') !== 0 || path.indexOf('/api/profiles') === 0) return path;
+    var hashAt = path.indexOf('#');
+    var hash = '';
+    if (hashAt >= 0) {
+      hash = path.substring(hashAt);
+      path = path.substring(0, hashAt);
+    }
+    return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'profile=' + encodeURIComponent(String(pid)) + hash;
+  }
+
+  /* cb(err, data, status, errorCode): status/errorCode let callers tell a 403
+     wrong_pin from a 400 invalid_name; older callers ignore the extra args. */
   function apiRequest(method, path, body, timeoutMs, cb) {
     var xhr = new XMLHttpRequest();
-    var url = state.apiBase + path;
+    var sentPath = withProfileParam(path);
+    var sentProfile = sentPath !== path;
+    var sentProfileId = state.profiles.activeId;
+    var url = state.apiBase + sentPath;
     var done = false;
 
-    function finish(err, data) {
+    function finish(err, data, status, code) {
       if (done) return;
       done = true;
-      if (cb) cb(err, data);
+      if (cb) cb(err, data, status || 0, code || '');
     }
 
     try {
@@ -463,7 +538,18 @@
           finish('Cannot reach Ember server (' + state.apiBase + ')', null);
         }
       } else {
-        finish('Server error ' + xhr.status, null);
+        var code = '';
+        try {
+          var errBody = JSON.parse(xhr.responseText || '{}');
+          if (errBody && typeof errBody.error === 'string') code = errBody.error;
+        } catch (e2) {}
+        /* Only when the id sent is still active: a late reply for an old id must not
+           undo a profile the user has just picked. */
+        if (xhr.status === 404 && code === 'unknown_profile' && sentProfile &&
+            sentProfileId === state.profiles.activeId) {
+          handleUnknownProfile();
+        }
+        finish('Server error ' + xhr.status, null, xhr.status, code);
       }
     };
 
@@ -1809,6 +1895,7 @@
      7. ON-SCREEN KEYBOARD MODAL (keyboard.rs 1:1)
      ======================================================================== */
   function getKbCharRows() {
+    /* 'name' (profile names) shares the search grid: letters, digits, - ' . & */
     return state.kb.mode === 'url' ? KB_URL_ROWS : KB_SEARCH_ROWS;
   }
 
@@ -1828,7 +1915,11 @@
     var charRows = getKbCharRows();
     var html = '<div class="kb-title">' + escapeHtml(kb.title) + '</div>';
     html += '<div class="kb-input">';
-    html += '<img class="kb-input-icon" src="assets/icons/search.png" alt="">';
+    if (kb.mode !== 'name') {
+      html += '<img class="kb-input-icon" src="assets/icons/search.png" alt="">';
+    } else {
+      html += '<span class="kb-input-pad"></span>';
+    }
     html += '<div class="kb-input-field" id="kb-input-field"></div>';
     html += '</div>';
 
@@ -2111,9 +2202,46 @@
     });
   }
 
+  function settingsRootRows() {
+    var rows = [];
+    var ap = activeProfile();
+    if (ap) {
+      rows.push({ id: 'profile', label: 'Profile', val: ap.name });
+    }
+    rows.push({ id: 'refresh', label: 'Refresh Library', val: '' });
+    rows.push({ id: 'subtitles', label: 'Subtitles', val: subStyleOptionLabel('size', subStyle.size) + ' · ' + subStyleOptionLabel('background', subStyle.background) });
+    rows.push({ id: 'server', label: 'Server URL', val: shortHostOf(state.apiBase) });
+    rows.push({ id: 'info', label: 'System Info', val: '' });
+    rows.push({ id: 'exit', label: 'Exit Ember', val: '' });
+    return rows;
+  }
+
+  function settingsProfileRows() {
+    var ap = activeProfile();
+    if (!ap) return [];
+    var rows = [];
+    rows.push({ id: 'p_switch', label: 'Switch profile', val: '' });
+    rows.push({ id: 'p_rename', label: 'Rename', val: ap.name });
+    rows.push({ id: 'p_color', label: 'Colour', val: '', valHtml: '<span class="settings-swatch-wrap"><span class="settings-chev">‹</span><span class="settings-swatch" style="background:' + avatarColor(ap.color) + '"></span><span class="settings-chev">›</span></span>' });
+    rows.push({ id: 'p_autoplay', label: 'Autoplay next episode', val: ap.autoplay ? 'On' : 'Off' });
+    if (ap.has_pin) {
+      rows.push({ id: 'p_pin_change', label: 'Change PIN', val: '' });
+      rows.push({ id: 'p_pin_remove', label: 'Remove PIN', val: '' });
+    } else {
+      rows.push({ id: 'p_pin_set', label: 'Set PIN', val: '' });
+    }
+    rows.push({ id: 'p_add', label: 'Add profile', val: '' });
+    if (ap.id !== 1) {
+      rows.push({ id: 'p_delete', label: 'Delete profile', val: '' });
+    }
+    return rows;
+  }
+
   function renderSettings() {
     var s = state.settings;
     var html = '<div class="settings-card">';
+    var rows = [];
+    var title = 'Menu';
     if (s.level === 'info') {
       var sys = s.sys || {};
       var infoRows = [
@@ -2131,61 +2259,110 @@
         html += '</div>';
       }
       html += '</div>';
-    } else if (s.level === 'subtitles') {
-      html += '<div class="settings-title">Subtitles</div>';
+      s.rows = [];
+      html += '</div>';
+      elSettingsOverlay.innerHTML = html;
+      updateFocus();
+      return;
+    }
+    if (s.level === 'subtitles') {
+      title = 'Subtitles';
       for (var si = 0; si < SUB_STYLE_DEFS.length; si++) {
         var sd = SUB_STYLE_DEFS[si];
-        html += '<div class="settings-row" data-set-idx="' + si + '">';
-        html += '<span class="settings-row-label">' + escapeHtml(sd.label) + '</span>';
-        html += '<span class="settings-row-val">' + escapeHtml(subStyleOptionLabel(sd.key, subStyle[sd.key])) + '</span>';
-        html += '</div>';
+        rows.push({ id: 'sub', sub: si, label: sd.label, val: subStyleOptionLabel(sd.key, subStyle[sd.key]) });
       }
-    } else {
-      var rootRows = [
-        { label: 'Refresh Library', val: '' },
-        { label: 'Subtitles', val: subStyleOptionLabel('size', subStyle.size) + ' · ' + subStyleOptionLabel('background', subStyle.background) },
-        { label: 'Server URL', val: shortHostOf(state.apiBase) },
-        { label: 'System Info', val: '' },
-        { label: 'Exit Ember', val: '' }
+    } else if (s.level === 'profile') {
+      title = 'Profile';
+      rows = settingsProfileRows();
+      if (rows.length === 0) {
+        s.level = 'root';
+      }
+    } else if (s.level === 'confirmDelete') {
+      var dp = activeProfile();
+      title = 'Delete ' + (dp ? dp.name : 'profile') + '?';
+      rows = [
+        { id: 'p_delete_cancel', label: 'Cancel', val: '' },
+        { id: 'p_delete_confirm', label: 'Delete profile', val: '' }
       ];
-      html += '<div class="settings-title">Menu</div>';
-      for (var ri = 0; ri < rootRows.length; ri++) {
-        html += '<div class="settings-row" data-set-idx="' + ri + '">';
-        html += '<span class="settings-row-label">' + escapeHtml(rootRows[ri].label) + '</span>';
-        if (rootRows[ri].val) {
-          html += '<span class="settings-row-val">' + escapeHtml(rootRows[ri].val) + '</span>';
-        }
-        html += '</div>';
+    }
+    if (s.level === 'root') {
+      title = 'Menu';
+      rows = settingsRootRows();
+    }
+    s.rows = rows;
+    if (s.idx >= rows.length) s.idx = Math.max(0, rows.length - 1);
+
+    html += '<div class="settings-title">' + escapeHtml(title) + '</div>';
+    if (s.level === 'confirmDelete') {
+      html += '<div class="settings-note">Its watch history and My List are removed. This can\'t be undone.</div>';
+    }
+    for (var ri = 0; ri < rows.length; ri++) {
+      html += '<div class="settings-row" data-set-idx="' + ri + '">';
+      html += '<span class="settings-row-label">' + escapeHtml(rows[ri].label) + '</span>';
+      if (rows[ri].valHtml) {
+        html += rows[ri].valHtml;
+      } else if (rows[ri].val) {
+        html += '<span class="settings-row-val">' + escapeHtml(rows[ri].val) + '</span>';
       }
+      html += '</div>';
     }
     html += '</div>';
     elSettingsOverlay.innerHTML = html;
     updateFocus();
   }
 
+  function settingsEnterLevel(level, idx) {
+    var s = state.settings;
+    if (s.level === 'root') s.parentIdx = s.idx;
+    s.level = level;
+    s.idx = idx || 0;
+    renderSettings();
+  }
+
+  function settingsRowIndex(id) {
+    var rows = state.settings.rows;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].id === id) return i;
+    }
+    return -1;
+  }
+
   function executeSettingsItem(idx, dir) {
     var s = state.settings;
-    if (s.level === 'subtitles') {
-      var def = SUB_STYLE_DEFS[idx];
+    var row = s.rows[idx];
+    if (!row) return;
+    var id = row.id;
+
+    if (id === 'sub') {
+      var def = SUB_STYLE_DEFS[row.sub];
       if (!def) return;
       cycleSubStyle(def.key, dir || 1);
       renderSettings();
       return;
     }
-    if (s.level !== 'root') return;
-    if (idx === 0) {
+    if (id.indexOf('p_') === 0) {
+      executeProfileSetting(id, dir);
+      return;
+    }
+    if (dir) return; /* Left/Right do nothing on plain root rows */
+
+    if (id === 'profile') {
+      settingsEnterLevel('profile', 0);
+    } else if (id === 'refresh') {
+      if (state.profiles.bootFailed) {
+        closeSettings();
+        bootProfiles(false);
+        return;
+      }
       state.home.data = null;
       state.live.data = null;
       state.trex.browse = null;
       closeSettings();
       switchPage(state.page, true);
       showToast('Refreshing library…');
-    } else if (idx === 1) {
-      s.parentIdx = idx;
-      s.level = 'subtitles';
-      s.idx = 0;
-      renderSettings();
-    } else if (idx === 2) {
+    } else if (id === 'subtitles') {
+      settingsEnterLevel('subtitles', 0);
+    } else if (id === 'server') {
       openKeyboard({
         mode: 'url',
         title: 'Server URL',
@@ -2197,21 +2374,19 @@
           if (!cleaned) return;
           state.apiBase = cleaned;
           try { window.localStorage.setItem(STORAGE_API_KEY, cleaned); } catch (e) {}
-          state.home.data = null;
-          state.live.data = null;
-          state.live.groupView = null;
-          state.trex.browse = null;
+          clearProfileCaches();
           showToast('Server URL saved');
           closeSettings();
-          switchPage('home', true);
+          /* A different server has its own profiles: run the startup gate again. */
+          state.profiles.supported = false;
+          state.profiles.activeId = null;
+          bootProfiles(false);
         }
       });
-    } else if (idx === 3) {
-      s.parentIdx = idx;
-      s.level = 'info';
-      renderSettings();
+    } else if (id === 'info') {
+      settingsEnterLevel('info', 0);
       refreshSettingsSystemInfo();
-    } else if (idx === 4) {
+    } else if (id === 'exit') {
       if (window.EmberPlatform && typeof window.EmberPlatform.exit === 'function') {
         window.EmberPlatform.exit();
       } else if (window.webOSSystem && typeof window.webOSSystem.platformBack === 'function') {
@@ -2220,6 +2395,660 @@
         window.close();
         closeSettings();
       }
+    }
+  }
+
+  /* ========================================================================
+     8b. PROFILES: PICKER, PIN PAD, SETTINGS → PROFILE (spec §4, §6)
+     ======================================================================== */
+  function loadStoredProfileId() {
+    try {
+      var raw = window.localStorage.getItem(STORAGE_PROFILE_KEY);
+      if (raw === null || raw === undefined || raw === '') return null;
+      var n = parseInt(raw, 10);
+      return isFinite(n) ? n : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function storeProfileId(id) {
+    try {
+      if (id === null || id === undefined) window.localStorage.removeItem(STORAGE_PROFILE_KEY);
+      else window.localStorage.setItem(STORAGE_PROFILE_KEY, String(id));
+    } catch (e) {}
+  }
+
+  function findProfile(id) {
+    if (id === null || id === undefined) return null;
+    var list = state.profiles.list;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) return list[i];
+    }
+    return null;
+  }
+
+  function activeProfile() {
+    if (!state.profiles.supported) return null;
+    return findProfile(state.profiles.activeId);
+  }
+
+  function replaceProfile(p) {
+    var list = state.profiles.list;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === p.id) {
+        list[i] = p;
+        return;
+      }
+    }
+    list.push(p);
+  }
+
+  function avatarColor(c) {
+    var n = AVATAR_PALETTE.length;
+    var i = parseInt(c, 10);
+    if (!isFinite(i)) i = 0;
+    return AVATAR_PALETTE[((i % n) + n) % n];
+  }
+
+  function profileInitial(name) {
+    var s = trimStr(name);
+    return s ? s.charAt(0).toUpperCase() : '?';
+  }
+
+  function capitaliseFirst(s) {
+    var t = trimStr(s);
+    return t ? t.charAt(0).toUpperCase() + t.substring(1) : '';
+  }
+
+  function svgLockHtml() {
+    return '<svg class="profile-lock-svg" width="22" height="22" viewBox="0 0 20 20" fill="none">' +
+      '<rect x="4" y="9" width="12" height="8.5" rx="2" fill="currentColor"/>' +
+      '<path d="M6.8 9V6.6a3.2 3.2 0 0 1 6.4 0V9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' +
+      '</svg>';
+  }
+
+  function clearProfileCaches() {
+    state.home.data = null;
+    state.home.zone = 'spot';
+    state.home.spotIndex = 0;
+    state.home.rowIndex = 0;
+    state.home.rowCols = [];
+    state.home.rowScrolls = [];
+    state.live.data = null;
+    state.live.groupView = null;
+    state.trex.browse = null;
+    state.trex.searchItems = [];
+    state.trex.searchTotal = 0;
+    state.jf.items = [];
+    state.jf.total = 0;
+    state.info.item = null;
+    state.info.data = null;
+    state.dirtyHome = false;
+  }
+
+  /* Hide every browse overlay without running their close side effects. */
+  function closeAllOverlays() {
+    releaseImages(elInfoOverlay);
+    var els = [elInfoOverlay, elModalOverlay, elKbOverlay, elSettingsOverlay, elProfilesOverlay, elPinOverlay];
+    for (var i = 0; i < els.length; i++) {
+      els[i].classList.add('is-hidden');
+      els[i].innerHTML = '';
+    }
+    elModalOverlay.className = 'overlay is-hidden';
+    state.trex.openPicker = null;
+    state.info.item = null;
+    state.info.data = null;
+    state.layer = 'page';
+  }
+
+  function setActiveProfile(id) {
+    state.profiles.activeId = id;
+    storeProfileId(id);
+  }
+
+  /* Startup gate (spec §4). Also re-run after a Server URL change, on Refresh when the
+     last attempt could not reach the server, and when the server reports the stored
+     profile unknown (forceGate). An older server without /api/profiles keeps today's
+     behaviour: no profile parameter, no picker. */
+  function bootProfiles(forceGate) {
+    var pr = state.profiles;
+    if (pr.booting) return;
+    pr.booting = true;
+    stopSpotTimer();
+    abortActivePageXhr();
+    releaseImages(elPageRoot);
+    state.layer = 'page';
+    state.page = 'home';
+    state.navIndex = 0;
+    updateNavDom();
+    renderLoading(true);
+    apiRequest('GET', '/api/profiles', null, PROFILES_TIMEOUT_MS, function (err, data, status) {
+      pr.booting = false;
+      pr.handlingStale = false;
+      if (err || !data || typeof data.length !== 'number' || data.length === 0) {
+        pr.supported = false;
+        pr.list = [];
+        pr.activeId = null;
+        pr.bootFailed = !!err && !status;
+        switchPage('home', true);
+        return;
+      }
+      pr.supported = true;
+      pr.bootFailed = false;
+      pr.list = data;
+      var remembered = findProfile(loadStoredProfileId());
+      if (forceGate || data.length > 1 || data[0].has_pin || (remembered && remembered.has_pin)) {
+        pr.activeId = null;
+        openProfiles(true, remembered ? remembered.id : null);
+      } else {
+        setActiveProfile(data[0].id);
+        switchPage('home', true);
+      }
+    });
+  }
+
+  /* 404 unknown_profile: the stored profile is gone (deleted elsewhere, other server).
+     Forget it, drop playback without reporting (a 'stop' would 404 again) and reopen
+     the picker as a gate. */
+  function handleUnknownProfile() {
+    var pr = state.profiles;
+    if (pr.handlingStale) return;
+    pr.handlingStale = true;
+    storeProfileId(null);
+    pr.activeId = null;
+    setTimeout(function () {
+      if (state.player.active) stopPlayback(true);
+      closeAllOverlays();
+      clearProfileCaches();
+      bootProfiles(true);
+    }, 0);
+  }
+
+  function openProfiles(gate, focusId) {
+    var pr = state.profiles;
+    stopSpotTimer();
+    if (state.layer !== 'profiles' && state.layer !== 'pinpad') {
+      pr.returnLayer = state.layer;
+    }
+    pr.gate = !!gate;
+    pr.idx = 0;
+    var want = (focusId !== null && focusId !== undefined) ? focusId : pr.activeId;
+    for (var i = 0; i < pr.list.length; i++) {
+      if (pr.list[i].id === want) { pr.idx = i; break; }
+    }
+    state.layer = 'profiles';
+    renderProfiles();
+    elProfilesOverlay.classList.remove('is-hidden');
+    updateFocus();
+  }
+
+  function renderProfiles() {
+    var pr = state.profiles;
+    var html = '<div class="profiles-title">Who\'s watching?</div>';
+    html += '<div class="profiles-row">';
+    for (var i = 0; i < pr.list.length; i++) {
+      var pf = pr.list[i];
+      html += '<div class="profile-tile" data-profile-idx="' + i + '">';
+      html += '<div class="profile-avatar" style="background:' + avatarColor(pf.color) + '">' + escapeHtml(profileInitial(pf.name)) + '</div>';
+      html += '<div class="profile-name">' + escapeHtml(pf.name) + '</div>';
+      html += '<div class="profile-lock">' + (pf.has_pin ? svgLockHtml() : '') + '</div>';
+      html += '</div>';
+    }
+    html += '</div>';
+    html += '<div class="profiles-hint">' + (pr.gate ? 'Choose a profile' : 'Back to return') + '</div>';
+    elProfilesOverlay.innerHTML = html;
+  }
+
+  function closeProfiles() {
+    var pr = state.profiles;
+    elProfilesOverlay.classList.add('is-hidden');
+    elProfilesOverlay.innerHTML = '';
+    pr.gate = false;
+    state.layer = pr.returnLayer || 'page';
+    if (state.layer === 'settings') renderSettings();
+    else updateFocus();
+  }
+
+  function chooseProfile(idx) {
+    var pr = state.profiles;
+    var pf = pr.list[idx];
+    if (!pf) return;
+    if (!pr.gate && pf.id === pr.activeId) {
+      closeProfiles();
+      return;
+    }
+    if (pf.has_pin) {
+      openPinpad({
+        purpose: 'unlock',
+        profile: pf,
+        onDone: function () { selectProfile(pf); }
+      });
+      return;
+    }
+    selectProfile(pf);
+  }
+
+  /* Make pf active: forget every cached page (rows carry per-profile watch state)
+     and reload Home. */
+  function selectProfile(pf) {
+    var pr = state.profiles;
+    var wasGate = pr.gate;
+    var changed = pr.activeId !== pf.id;
+    setActiveProfile(pf.id);
+    pr.gate = false;
+    pr.handlingStale = false;
+    closeAllOverlays();
+    clearProfileCaches();
+    switchPage('home', true);
+    if (changed && !wasGate) showToast('Watching as ' + pf.name);
+  }
+
+  function handleProfilesKey(action) {
+    var pr = state.profiles;
+    if (action === 'back') {
+      if (!pr.gate) closeProfiles();
+      return;
+    }
+    if (action === 'left') {
+      if (pr.idx > 0) { pr.idx--; updateFocus(); }
+    } else if (action === 'right') {
+      if (pr.idx < pr.list.length - 1) { pr.idx++; updateFocus(); }
+    } else if (action === 'ok') {
+      chooseProfile(pr.idx);
+    }
+  }
+
+  /* ---- PIN pad ----
+     Stages per purpose (mirrors ember-ui pinpad.rs): unlock = current; set = new →
+     confirm; change = current → new → confirm; remove = current. One request at the end;
+     awaiting blocks a double submit. Keys: D-pad + OK on the grid, digits 0-9 (top row
+     and numpad) type directly, Backspace (keyCode 8, desktop) deletes a digit, while the
+     remote's Back (461) / Escape cancel the pad: Back must always be a way out. */
+  function pinStages(purpose) {
+    if (purpose === 'set') return ['new', 'confirm'];
+    if (purpose === 'change') return ['current', 'new', 'confirm'];
+    return ['current'];
+  }
+
+  function openPinpad(opts) {
+    var pn = state.pin;
+    pn.returnLayer = state.layer;
+    pn.purpose = opts.purpose || 'unlock';
+    pn.profile = opts.profile;
+    pn.onDone = opts.onDone || null;
+    pn.stage = pinStages(pn.purpose)[0];
+    pn.digits = '';
+    pn.current = '';
+    pn.fresh = '';
+    pn.message = '';
+    pn.awaiting = false;
+    pn.row = 0;
+    pn.col = 0;
+    state.layer = 'pinpad';
+    renderPinpad();
+    elPinOverlay.classList.remove('is-hidden');
+    updateFocus();
+  }
+
+  function closePinpad() {
+    var pn = state.pin;
+    if (pn.shakeTimer) { clearTimeout(pn.shakeTimer); pn.shakeTimer = null; }
+    elPinOverlay.classList.add('is-hidden');
+    elPinOverlay.innerHTML = '';
+    pn.awaiting = false;
+    state.layer = pn.returnLayer || 'page';
+    if (state.layer === 'settings') renderSettings();
+    else updateFocus();
+  }
+
+  function pinTitle() {
+    var pn = state.pin;
+    var name = pn.profile ? pn.profile.name : '';
+    if (pn.stage === 'new') return 'Choose a 4-digit PIN';
+    if (pn.stage === 'confirm') return 'Confirm the new PIN';
+    if (pn.purpose === 'unlock') return 'Enter PIN for ' + name;
+    return 'Enter current PIN';
+  }
+
+  function renderPinpad() {
+    var pn = state.pin;
+    var pf = pn.profile;
+    var html = '<div class="pin-screen">';
+    if (pf) {
+      html += '<div class="pin-avatar" style="background:' + avatarColor(pf.color) + '">' + escapeHtml(profileInitial(pf.name)) + '</div>';
+    }
+    html += '<div class="pin-title" id="pin-title">' + escapeHtml(pinTitle()) + '</div>';
+    html += '<div class="pin-dots" id="pin-dots"></div>';
+    html += '<div class="pin-msg" id="pin-msg"></div>';
+    html += '<div class="pin-grid">';
+    for (var r = 0; r < PIN_GRID.length; r++) {
+      html += '<div class="pin-row">';
+      for (var c = 0; c < PIN_GRID[r].length; c++) {
+        var k = PIN_GRID[r][c];
+        var label = k === 'del' ? '⌫' : (k === 'ok' ? 'OK' : k);
+        var cls = 'pin-key' + (k === 'del' ? ' is-del' : '') + (k === 'ok' ? ' is-ok' : '');
+        html += '<div class="' + cls + '" data-pin-r="' + r + '" data-pin-c="' + c + '">' + label + '</div>';
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+    html += '<div class="pin-hint">Back to cancel</div>';
+    html += '</div>';
+    elPinOverlay.innerHTML = html;
+    updatePinDom();
+  }
+
+  function updatePinDom() {
+    var pn = state.pin;
+    var dots = document.getElementById('pin-dots');
+    if (dots) {
+      var h = '';
+      for (var i = 0; i < PIN_LEN; i++) {
+        h += '<span class="pin-dot' + (i < pn.digits.length ? ' is-filled' : '') + '"></span>';
+      }
+      dots.innerHTML = h;
+    }
+    var msg = document.getElementById('pin-msg');
+    if (msg) msg.textContent = pn.message || '';
+    var title = document.getElementById('pin-title');
+    if (title) title.textContent = pinTitle();
+    var okKey = elPinOverlay.querySelector('.pin-key.is-ok');
+    if (okKey) {
+      if (pn.digits.length === PIN_LEN && !pn.awaiting) okKey.classList.remove('is-disabled');
+      else okKey.classList.add('is-disabled');
+    }
+  }
+
+  function pinShake() {
+    var pn = state.pin;
+    var dots = document.getElementById('pin-dots');
+    if (!dots) return;
+    dots.classList.remove('is-shaking');
+    void dots.offsetWidth; /* restart the animation */
+    dots.classList.add('is-shaking');
+    if (pn.shakeTimer) clearTimeout(pn.shakeTimer);
+    pn.shakeTimer = setTimeout(function () {
+      pn.shakeTimer = null;
+      var d = document.getElementById('pin-dots');
+      if (d) d.classList.remove('is-shaking');
+    }, PIN_SHAKE_MS);
+  }
+
+  /* Wrong PIN / mismatch: clear, shake, show the message, restart at stage. */
+  function pinReject(message, stage) {
+    var pn = state.pin;
+    pn.awaiting = false;
+    pn.digits = '';
+    pn.stage = stage || pinStages(pn.purpose)[0];
+    if (pn.stage === pinStages(pn.purpose)[0]) {
+      pn.current = '';
+      pn.fresh = '';
+    }
+    pn.message = message;
+    pn.row = 0;
+    pn.col = 0;
+    updatePinDom();
+    updateFocus();
+    pinShake();
+  }
+
+  function pinTypeDigit(d) {
+    var pn = state.pin;
+    if (pn.awaiting || pn.digits.length >= PIN_LEN) return;
+    pn.digits += d;
+    pn.message = '';
+    if (pn.digits.length === PIN_LEN) {
+      pn.row = 3;
+      pn.col = 2;
+    }
+    updatePinDom();
+    updateFocus();
+  }
+
+  function pinDelete() {
+    var pn = state.pin;
+    if (pn.awaiting || pn.digits.length === 0) return;
+    pn.digits = pn.digits.slice(0, -1);
+    pn.message = '';
+    updatePinDom();
+  }
+
+  function pressPinKey(r, c) {
+    var k = PIN_GRID[r] && PIN_GRID[r][c];
+    if (!k) return;
+    if (k === 'del') pinDelete();
+    else if (k === 'ok') submitPin();
+    else pinTypeDigit(k);
+  }
+
+  function submitPin() {
+    var pn = state.pin;
+    if (pn.awaiting || pn.digits.length < PIN_LEN) return;
+    var entry = pn.digits;
+    if (pn.stage === 'current') {
+      pn.current = entry;
+      if (pn.purpose === 'change') {
+        pn.stage = 'new';
+        pn.digits = '';
+        pn.message = '';
+        pn.row = 0;
+        pn.col = 0;
+        updatePinDom();
+        updateFocus();
+        return;
+      }
+    } else if (pn.stage === 'new') {
+      pn.fresh = entry;
+      pn.stage = 'confirm';
+      pn.digits = '';
+      pn.message = '';
+      pn.row = 0;
+      pn.col = 0;
+      updatePinDom();
+      updateFocus();
+      return;
+    } else if (pn.stage === 'confirm' && entry !== pn.fresh) {
+      pn.fresh = '';
+      pinReject('PINs don\'t match', 'new');
+      return;
+    }
+
+    var pf = pn.profile;
+    if (!pf) return;
+    var base = '/api/profiles/' + encodeURIComponent(String(pf.id));
+    var path;
+    var body;
+    if (pn.purpose === 'unlock') {
+      path = base + '/unlock';
+      body = { pin: pn.current };
+    } else if (pn.purpose === 'set') {
+      path = base + '/pin';
+      body = { pin: pn.fresh };
+    } else if (pn.purpose === 'change') {
+      path = base + '/pin';
+      body = { current: pn.current, pin: pn.fresh };
+    } else {
+      path = base + '/pin';
+      body = { current: pn.current, pin: '' };
+    }
+    pn.awaiting = true;
+    updatePinDom();
+    var purpose = pn.purpose;
+    apiRequest('POST', path, body, 8000, function (err, data, status, code) {
+      if (state.layer !== 'pinpad' || state.pin.purpose !== purpose || state.pin.profile !== pf) return;
+      if (!err) {
+        var cb = pn.onDone;
+        closePinpad();
+        if (cb) cb();
+        return;
+      }
+      if (status === 403 || code === 'wrong_pin') {
+        pinReject('Wrong PIN');
+      } else if (status === 404) {
+        pinReject('Profile not found');
+      } else if (status === 400) {
+        pinReject('PIN must be 4 digits');
+      } else {
+        pinReject(status ? 'Could not check PIN' : 'Cannot reach Ember server');
+      }
+    });
+  }
+
+  function handlePinKey(action, rawEvent) {
+    var pn = state.pin;
+    var kc = rawEvent ? rawEvent.keyCode : 0;
+    if (kc >= 48 && kc <= 57 && !rawEvent.shiftKey) {
+      rawEvent.preventDefault();
+      pinTypeDigit(String(kc - 48));
+      return;
+    }
+    if (kc >= 96 && kc <= 105) {
+      rawEvent.preventDefault();
+      pinTypeDigit(String(kc - 96));
+      return;
+    }
+    if (kc === 8) {
+      pinDelete();
+      return;
+    }
+    if (!action) return;
+    if (action === 'back') {
+      closePinpad();
+      return;
+    }
+    if (action === 'left') {
+      if (pn.col > 0) { pn.col--; updateFocus(); }
+    } else if (action === 'right') {
+      if (pn.col < 2) { pn.col++; updateFocus(); }
+    } else if (action === 'up') {
+      if (pn.row > 0) { pn.row--; updateFocus(); }
+    } else if (action === 'down') {
+      if (pn.row < PIN_GRID.length - 1) { pn.row++; updateFocus(); }
+    } else if (action === 'ok') {
+      pressPinKey(pn.row, pn.col);
+    }
+  }
+
+  /* ---- Settings → Profile ---- */
+  function updateActiveProfile(body, okMsg) {
+    var ap = activeProfile();
+    if (!ap) return;
+    apiRequest('POST', '/api/profiles/' + encodeURIComponent(String(ap.id)), body, 8000, function (err, data, status, code) {
+      if (err || !data || data.id === undefined) {
+        if (code === 'invalid_name') showToast('Names are 1 to 24 characters');
+        else showToast('Could not update profile');
+        return;
+      }
+      replaceProfile(data);
+      if (state.layer === 'settings') renderSettings();
+      if (okMsg) showToast(okMsg);
+    });
+  }
+
+  function executeProfileSetting(id, dir) {
+    var s = state.settings;
+    var ap = activeProfile();
+    if (!ap) return;
+
+    if (id === 'p_color') {
+      var n = AVATAR_PALETTE.length;
+      var next = (((ap.color + (dir || 1)) % n) + n) % n;
+      ap.color = next; /* optimistic: the swatch follows each press at once */
+      renderSettings();
+      updateActiveProfile({ color: next }, '');
+      return;
+    }
+    if (id === 'p_autoplay') {
+      ap.autoplay = !ap.autoplay;
+      renderSettings();
+      updateActiveProfile({ autoplay: ap.autoplay }, '');
+      return;
+    }
+    if (dir) return;
+
+    if (id === 'p_switch') {
+      /* Refresh first: another screen may have added or removed profiles. */
+      apiRequest('GET', '/api/profiles', null, PROFILES_TIMEOUT_MS, function (err, data) {
+        if (state.layer !== 'settings') return;
+        if (!err && data && typeof data.length === 'number' && data.length > 0) {
+          state.profiles.list = data;
+        }
+        openProfiles(false, ap.id);
+      });
+    } else if (id === 'p_rename') {
+      openKeyboard({
+        mode: 'name',
+        title: 'Rename profile',
+        placeholder: 'Profile name',
+        doneLabel: 'Save',
+        initialText: ap.name,
+        onSubmit: function (val) {
+          var name = capitaliseFirst(val);
+          if (!name) return;
+          updateActiveProfile({ name: name }, 'Profile renamed');
+        }
+      });
+    } else if (id === 'p_pin_set' || id === 'p_pin_change' || id === 'p_pin_remove') {
+      var purpose = id === 'p_pin_set' ? 'set' : (id === 'p_pin_change' ? 'change' : 'remove');
+      openPinpad({
+        purpose: purpose,
+        profile: ap,
+        onDone: function () {
+          ap.has_pin = purpose !== 'remove';
+          if (state.layer === 'settings') {
+            renderSettings(); /* rows changed: Set PIN <-> Change / Remove PIN */
+            state.settings.idx = Math.max(0, settingsRowIndex(purpose === 'remove' ? 'p_pin_set' : 'p_pin_change'));
+            updateFocus();
+          }
+          showToast(purpose === 'set' ? 'PIN set' : (purpose === 'change' ? 'PIN changed' : 'PIN removed'));
+        }
+      });
+    } else if (id === 'p_add') {
+      openKeyboard({
+        mode: 'name',
+        title: 'Add profile',
+        placeholder: 'Profile name',
+        doneLabel: 'Add',
+        initialText: '',
+        onSubmit: function (val) {
+          var name = capitaliseFirst(val);
+          if (!name) return;
+          apiRequest('POST', '/api/profiles', { name: name }, 8000, function (err, data, status, code) {
+            if (err || !data || data.id === undefined) {
+              if (code === 'invalid_name') showToast('Names are 1 to 24 characters');
+              else showToast('Could not add profile');
+              return;
+            }
+            replaceProfile(data);
+            selectProfile(data);
+          });
+        }
+      });
+    } else if (id === 'p_delete') {
+      s.level = 'confirmDelete';
+      s.idx = 0;
+      renderSettings();
+    } else if (id === 'p_delete_cancel') {
+      s.level = 'profile';
+      renderSettings();
+      s.idx = Math.max(0, settingsRowIndex('p_delete'));
+      updateFocus();
+    } else if (id === 'p_delete_confirm') {
+      var victim = ap;
+      apiRequest('DELETE', '/api/profiles/' + encodeURIComponent(String(victim.id)), null, 8000, function (err, data, status, code) {
+        if (err) {
+          showToast(code === 'cannot_delete_default' ? 'This profile can\'t be deleted' : 'Could not delete profile');
+          return;
+        }
+        var list = state.profiles.list;
+        for (var i = list.length - 1; i >= 0; i--) {
+          if (list[i].id === victim.id) list.splice(i, 1);
+        }
+        var home = findProfile(1) || list[0];
+        if (home) selectProfile(home);
+        showToast(victim.name + ' deleted');
+      });
     }
   }
 
@@ -2236,14 +3065,16 @@
     try { elVideo.load(); } catch (e) {}
   }
 
-  function sendProgress(eventName) {
+  /* finished: autoplay is moving on — the server records the position, then marks the
+     episode finished (one request; spec §3). */
+  function sendProgress(eventName, finished) {
     var p = state.player;
     if (!p.item || !p.play || p.play.live) return;
     var pos = (elVideo && isFinite(elVideo.currentTime)) ? elVideo.currentTime : 0;
     var dur = (elVideo && isFinite(elVideo.duration) && elVideo.duration > 0)
       ? elVideo.duration
       : (p.play.duration_secs || 0);
-    apiRequest('POST', '/api/progress', {
+    var body = {
       source: p.item.source,
       kind: p.item.kind,
       id: p.item.id,
@@ -2252,18 +3083,22 @@
       paused: !!elVideo.paused,
       event: eventName,
       play_session_id: p.play.play_session_id || ''
-    }, 5000, null);
+    };
+    if (finished) body.finished = true;
+    apiRequest('POST', '/api/progress', body, 5000, null);
   }
 
-  function startPlayback(itemRaw, liveChannels, liveIdx) {
+  /* stopReported: the caller already sent this item's 'stop' (Up-next advance). */
+  function startPlayback(itemRaw, liveChannels, liveIdx, stopReported) {
     var item = normItem(itemRaw);
     if (!item) return;
 
     stopSpotTimer();
     var p = state.player;
+    resetUpNext();
     if (p.active) {
       if (p.progressTimer) { clearInterval(p.progressTimer); p.progressTimer = null; }
-      sendProgress('stop');
+      if (!stopReported) sendProgress('stop');
       teardownVideoElement();
     } else {
       p.returnLayer = state.layer === 'player' ? p.returnLayer : state.layer;
@@ -2315,6 +3150,7 @@
     var play = p.play;
     teardownVideoElement();
     p.seekApplied = false;
+    resetUpNext();
 
     if (play.subtitles && play.subtitles.length > 0) {
       for (var i = 0; i < play.subtitles.length; i++) {
@@ -2361,15 +3197,17 @@
     }
   }
 
-  function stopPlayback() {
+  /* quiet: drop playback without reporting progress or navigating (stale profile). */
+  function stopPlayback(quiet) {
     var p = state.player;
     if (!p.active) return;
+    resetUpNext();
 
     if (p.osdTimer) { clearTimeout(p.osdTimer); p.osdTimer = null; }
     if (p.seekTimer) { clearTimeout(p.seekTimer); p.seekTimer = null; }
     if (p.progressTimer) { clearInterval(p.progressTimer); p.progressTimer = null; }
 
-    sendProgress('stop');
+    if (!quiet) sendProgress('stop');
     teardownVideoElement();
 
     p.active = false;
@@ -2387,6 +3225,10 @@
     elPlayerRoot.classList.add('is-hidden');
     elBrowseRoot.classList.remove('is-hidden');
 
+    if (quiet) {
+      state.layer = 'page';
+      return;
+    }
     state.layer = p.returnLayer || 'page';
     if (state.layer === 'info' && state.info.item) {
       openInfo(state.info.item);
@@ -2401,6 +3243,7 @@
     var p = state.player;
     p.errorState = true;
     p.errorBtnIdx = 0;
+    resetUpNext();
     elPlayerSpinner.classList.add('is-hidden');
     elOsd.classList.add('is-hidden');
     var html = '<div class="player-error-title">' + escapeHtml(title) + '</div>';
@@ -2604,24 +3447,35 @@
   function hideOsd() {
     var p = state.player;
     if (p.osdTimer) { clearTimeout(p.osdTimer); p.osdTimer = null; }
+    var hadDrawer = !!p.drawer;
     p.osdVisible = false;
     p.drawer = null;
     elOsdDrawer.classList.add('is-hidden');
     elOsd.classList.add('is-hidden');
+    if (hadDrawer) {
+      elOsdDrawer.innerHTML = '';
+      buildOsdActions(); /* drop the stale opener highlight */
+    }
+    /* The OSD hands the keys back to a visible Up-next card. */
+    if (p.active && state.layer === 'player' && p.upnext.visible) updateFocus();
   }
 
   function togglePlayPause() {
-    if (!state.player.active || state.player.errorState) return;
+    var p = state.player;
+    if (!p.active || p.errorState) return;
+    /* With the Up-next card up (and the OSD down) the card keeps the remote. */
+    var cardOwnsKeys = p.upnext.visible && !p.osdVisible;
     if (elVideo.paused) {
       var pr = elVideo.play();
       if (pr && typeof pr.catch === 'function') pr.catch(function () {});
-      showOsd(true);
+      if (!cardOwnsKeys) showOsd(true);
     } else {
       elVideo.pause();
       sendProgress('pause');
-      showOsd(false);
+      if (!cardOwnsKeys) showOsd(false);
     }
     updateOsdDom();
+    if (cardOwnsKeys) renderUpNextCount();
   }
 
   function seekWithEscalation(dir) {
@@ -2647,6 +3501,7 @@
     var target = Math.max(0, cur + deltaSecs);
     if (dur > 0) target = Math.min(dur - 1, target);
     try { elVideo.currentTime = target; } catch (e) {}
+    checkUpNext();
 
     p.seekOffset += deltaSecs;
     if (p.seekTimer) clearTimeout(p.seekTimer);
@@ -2930,6 +3785,149 @@
     startPlayback({ source: 'live', kind: 'channel', id: liveChanId(ch) }, p.liveChannels, nextIdx);
   }
 
+  /* ---- Up-next card (spec §3) ----
+     Appears for an episode with next, profile autoplay on and a known duration of at
+     least 120 s once 30 s or less remain. A 1 s timer (not timeupdate, so it ticks
+     steadily) counts 10 → 0; the countdown holds while the video is paused. 0, Play now
+     or a real EOF advance; Cancel hides it for the rest of this episode; seeking back out
+     of the lead window hides and re-arms it. Works with the Android NativeVideo shim: it
+     only reads currentTime / duration / paused and listens to timeupdate / ended. */
+  function playerDuration() {
+    var p = state.player;
+    if (isFinite(elVideo.duration) && elVideo.duration > 0) return elVideo.duration;
+    return (p.play && p.play.duration_secs) || 0;
+  }
+
+  function upNextEligible() {
+    var p = state.player;
+    return !!(p.active && !p.errorState && p.play && !p.play.live && p.play.autoplay &&
+      p.play.next && p.play.next.item && playerDuration() >= UP_NEXT_MIN_DURATION_SECS);
+  }
+
+  function checkUpNext() {
+    var p = state.player;
+    var u = p.upnext;
+    if (!upNextEligible()) {
+      if (u.visible) hideUpNext();
+      return;
+    }
+    var cur = isFinite(elVideo.currentTime) ? elVideo.currentTime : 0;
+    var remaining = playerDuration() - cur;
+    if (u.visible) {
+      if (remaining > UP_NEXT_LEAD_SECS + 1) hideUpNext(); /* sought back: re-arm */
+      return;
+    }
+    if (u.cancelled) return;
+    if (remaining <= UP_NEXT_LEAD_SECS && remaining > -1) showUpNext();
+  }
+
+  function stopUpNextTimer() {
+    var u = state.player.upnext;
+    if (u.timer) { clearInterval(u.timer); u.timer = null; }
+  }
+
+  function renderUpNextCount() {
+    var el = document.getElementById('upnext-count');
+    if (!el) return;
+    var u = state.player.upnext;
+    el.textContent = 'Playing in ' + u.countdown;
+    if (elVideo.paused) el.classList.add('is-paused');
+    else el.classList.remove('is-paused');
+  }
+
+  function showUpNext() {
+    var p = state.player;
+    var u = p.upnext;
+    var next = p.play.next;
+    u.visible = true;
+    u.countdown = UP_NEXT_COUNTDOWN_SECS;
+    u.focus = 0;
+    var thumb = next.thumb ? resolveUrl(next.thumb) : '';
+    var thumbEl = document.getElementById('upnext-thumb');
+    if (thumbEl) {
+      thumbEl.innerHTML = thumb
+        ? '<img src="' + escapeHtml(thumb) + '" alt="">'
+        : '<div class="upnext-thumb-ph">' + escapeHtml(next.label || '') + '</div>';
+      var thumbImg = thumbEl.getElementsByTagName('img')[0];
+      if (thumbImg) {
+        thumbImg.addEventListener('error', function () {
+          thumbEl.innerHTML = '<div class="upnext-thumb-ph">' + escapeHtml(next.label || '') + '</div>';
+        });
+      }
+    }
+    var titleEl = document.getElementById('upnext-title');
+    if (titleEl) {
+      var parts = [];
+      if (next.label) parts.push(next.label);
+      if (next.title) parts.push(next.title);
+      titleEl.textContent = parts.join(' · ');
+    }
+    var showEl = document.getElementById('upnext-show');
+    if (showEl) showEl.textContent = next.show_title || '';
+    renderUpNextCount();
+    if (p.osdVisible) hideOsd(); /* also closes any open OSD drawer */
+    stopUpNextTimer();
+    u.timer = setInterval(function () {
+      if (!u.visible || !p.active) { stopUpNextTimer(); return; }
+      if (elVideo.paused) { renderUpNextCount(); return; }
+      u.countdown--;
+      if (u.countdown <= 0) {
+        advanceToNext();
+        return;
+      }
+      renderUpNextCount();
+    }, 1000);
+    updateFocus();
+  }
+
+  function hideUpNext() {
+    var u = state.player.upnext;
+    stopUpNextTimer();
+    u.visible = false;
+    syncUpNextDom();
+    if (state.layer === 'player') updateFocus();
+  }
+
+  function cancelUpNext() {
+    state.player.upnext.cancelled = true;
+    hideUpNext();
+  }
+
+  function resetUpNext() {
+    var u = state.player.upnext;
+    stopUpNextTimer();
+    u.visible = false;
+    u.cancelled = false;
+    u.focus = 0;
+    syncUpNextDom();
+  }
+
+  /* Card placement: hidden behind an open OSD drawer, lifted above the OSD title block
+     while the OSD is up, bottom-right otherwise. */
+  function syncUpNextDom() {
+    var p = state.player;
+    var u = p.upnext;
+    if (!u.visible || !p.active || p.errorState || p.drawer) {
+      elUpNext.classList.add('is-hidden');
+      return;
+    }
+    elUpNext.classList.remove('is-hidden');
+    if (p.osdVisible) elUpNext.classList.add('is-over-osd');
+    else elUpNext.classList.remove('is-over-osd');
+  }
+
+  /* Countdown 0, Play now, or EOF with the card up: one 'stop' carrying finished:true,
+     then the next episode (startPlayback must not send a second 'stop'). */
+  function advanceToNext() {
+    var p = state.player;
+    if (!p.active || !p.play || !p.play.next || !p.play.next.item) return;
+    var nextItem = p.play.next.item;
+    resetUpNext();
+    if (p.progressTimer) { clearInterval(p.progressTimer); p.progressTimer = null; }
+    sendProgress('stop', true);
+    startPlayback(nextItem, null, undefined, true);
+  }
+
   /* Video Element Event Hooks */
   elVideo.addEventListener('loadedmetadata', function () {
     var p = state.player;
@@ -2955,14 +3953,23 @@
   });
 
   elVideo.addEventListener('timeupdate', function () {
-    if (state.player.active && state.player.osdVisible) {
+    if (!state.player.active) return;
+    if (state.player.osdVisible) {
       updateOsdDom();
     }
+    checkUpNext();
   });
 
   elVideo.addEventListener('ended', function () {
-    if (state.player.active && state.player.play && !state.player.play.live) {
-      stopPlayback();
+    var p = state.player;
+    if (p.active && p.play && !p.play.live) {
+      /* A real EOF advances only while the card is up and not cancelled; an EOF the
+         card never saw (e.g. a dropped stream) stops exactly as before. */
+      if (p.upnext.visible && !p.upnext.cancelled && p.play.next) {
+        advanceToNext();
+      } else {
+        stopPlayback();
+      }
     }
   });
 
@@ -3019,6 +4026,18 @@
       return;
     }
 
+    /* 1b. PROFILE PICKER + PIN PAD */
+    if (state.layer === 'profiles') {
+      var pfEl = elProfilesOverlay.querySelector('[data-profile-idx="' + state.profiles.idx + '"]');
+      if (pfEl) pfEl.classList.add('is-focused');
+      return;
+    }
+    if (state.layer === 'pinpad') {
+      var pkEl = elPinOverlay.querySelector('[data-pin-r="' + state.pin.row + '"][data-pin-c="' + state.pin.col + '"]');
+      if (pkEl) pkEl.classList.add('is-focused');
+      return;
+    }
+
     /* 2. KEYBOARD */
     if (state.layer === 'keyboard') {
       var kEl = elKbOverlay.querySelector('[data-kb-r="' + state.kb.row + '"][data-kb-c="' + state.kb.col + '"]');
@@ -3039,7 +4058,7 @@
 
     /* 4. SETTINGS */
     if (state.layer === 'settings') {
-      if (state.settings.level === 'root' || state.settings.level === 'subtitles') {
+      if (state.settings.level !== 'info') {
         var sEl = elSettingsOverlay.querySelector('[data-set-idx="' + state.settings.idx + '"]');
         if (sEl) sEl.classList.add('is-focused');
       }
@@ -3052,6 +4071,12 @@
       if (p.errorState) {
         var eBtn = elPlayerError.querySelector('[data-perr="' + p.errorBtnIdx + '"]');
         if (eBtn) eBtn.classList.add('is-focused');
+        return;
+      }
+      syncUpNextDom();
+      if (p.upnext.visible && !p.osdVisible) {
+        var uBtn = elUpNext.querySelector('[data-upnext="' + p.upnext.focus + '"]');
+        if (uBtn) uBtn.classList.add('is-focused');
         return;
       }
       if (!p.osdVisible) return;
@@ -3833,32 +4858,27 @@
   function handleSettingsKey(action) {
     var s = state.settings;
     if (action === 'back') {
-      if (s.level !== 'root') {
+      if (s.level === 'confirmDelete') {
+        executeProfileSetting('p_delete_cancel');
+      } else if (s.level !== 'root') {
         s.level = 'root';
-        s.idx = s.parentIdx;
         renderSettings();
+        s.idx = Math.min(s.parentIdx, Math.max(0, s.rows.length - 1));
+        updateFocus();
       } else {
         closeSettings();
       }
       return;
     }
-    if (s.level === 'subtitles') {
-      if (action === 'up') {
-        if (s.idx > 0) { s.idx--; updateFocus(); }
-      } else if (action === 'down') {
-        if (s.idx < SUB_STYLE_DEFS.length - 1) { s.idx++; updateFocus(); }
-      } else if (action === 'left') {
-        executeSettingsItem(s.idx, -1);
-      } else if (action === 'right' || action === 'ok') {
-        executeSettingsItem(s.idx, 1);
-      }
-      return;
-    }
-    if (s.level !== 'root') return;
+    if (s.level === 'info') return;
     if (action === 'up') {
       if (s.idx > 0) { s.idx--; updateFocus(); }
     } else if (action === 'down') {
-      if (s.idx < 4) { s.idx++; updateFocus(); }
+      if (s.idx < s.rows.length - 1) { s.idx++; updateFocus(); }
+    } else if (action === 'left') {
+      executeSettingsItem(s.idx, -1);
+    } else if (action === 'right') {
+      executeSettingsItem(s.idx, 1);
     } else if (action === 'ok') {
       executeSettingsItem(s.idx);
     }
@@ -3905,6 +4925,25 @@
     if (action === 'ch_down' && p.play && p.play.live) {
       zapToLiveChannel(p.liveChanIdx - 1);
       return;
+    }
+
+    /* Up-next card up and OSD down: the card owns Left/Right/OK/Back (Back = Cancel).
+       Up/Down/Info fall through and raise the OSD, which then owns the keys. */
+    if (p.upnext.visible && !p.osdVisible) {
+      if (action === 'left' || action === 'right') {
+        p.upnext.focus = action === 'left' ? 0 : 1;
+        updateFocus();
+        return;
+      }
+      if (action === 'ok') {
+        if (p.upnext.focus === 0) advanceToNext();
+        else cancelUpNext();
+        return;
+      }
+      if (action === 'back') {
+        cancelUpNext();
+        return;
+      }
     }
 
     /* Picker open */
@@ -4028,7 +5067,19 @@
       return;
     }
 
+    /* PIN pad first: digit keys have no action. Gate layers swallow Home / Menu so
+       nothing routes around the picker. */
+    if (state.layer === 'pinpad') {
+      handlePinKey(action, e);
+      return;
+    }
+
     if (!action) return;
+
+    if (state.layer === 'profiles') {
+      handleProfilesKey(action);
+      return;
+    }
 
     if (action === 'home_shortcut') {
       if (state.layer === 'info') closeInfo();
@@ -4079,6 +5130,27 @@
     var t = e.target;
     var node;
 
+    if (state.layer === 'pinpad') {
+      node = findAttrAncestor(t, 'data-pin-r');
+      if (node) {
+        state.pin.row = parseInt(node.getAttribute('data-pin-r'), 10);
+        state.pin.col = parseInt(node.getAttribute('data-pin-c'), 10);
+        updateFocus();
+        if (isClick) pressPinKey(state.pin.row, state.pin.col);
+      }
+      return;
+    }
+
+    if (state.layer === 'profiles') {
+      node = findAttrAncestor(t, 'data-profile-idx');
+      if (node) {
+        state.profiles.idx = parseInt(node.getAttribute('data-profile-idx'), 10);
+        updateFocus();
+        if (isClick) chooseProfile(state.profiles.idx);
+      }
+      return;
+    }
+
     if (state.layer === 'player') {
       if (state.player.errorState) {
         node = findAttrAncestor(t, 'data-perr');
@@ -4087,6 +5159,14 @@
           updateFocus();
           if (isClick) handlePlayerKey('ok');
         }
+        return;
+      }
+      node = findAttrAncestor(t, 'data-upnext');
+      if (node && state.player.upnext.visible) {
+        state.player.upnext.focus = parseInt(node.getAttribute('data-upnext'), 10);
+        if (state.player.osdVisible) hideOsd();
+        updateFocus();
+        if (isClick) handlePlayerKey('ok');
         return;
       }
       if (!state.player.osdVisible) {
@@ -4317,13 +5397,16 @@
     scaleStage();
     window.addEventListener('resize', scaleStage);
     document.addEventListener('webOSRelaunch', function () {
-      if (!state.player.active) switchPage('home', true);
+      if (state.player.active || state.profiles.booting) return;
+      if (state.layer === 'profiles' || state.layer === 'pinpad') return;
+      if (state.profiles.bootFailed) bootProfiles(false);
+      else switchPage('home', true);
     });
 
     updateClock();
     setInterval(updateClock, 15000);
 
-    switchPage('home', true);
+    bootProfiles(false);
   }
 
   init();

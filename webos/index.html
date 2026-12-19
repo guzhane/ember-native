@@ -31,6 +31,8 @@
       <div id="modal-overlay" class="overlay is-hidden"></div>
       <div id="keyboard-overlay" class="overlay is-hidden"></div>
       <div id="settings-overlay" class="overlay is-hidden"></div>
+      <div id="profiles-overlay" class="overlay is-hidden"></div>
+      <div id="pinpad-overlay" class="overlay is-hidden"></div>
       <div id="toast" class="toast is-hidden"></div>
     </div>
 
@@ -70,6 +72,21 @@
         <div id="osd-drawer" class="osd-picker is-hidden"></div>
         <div id="osd-actions" class="osd-actions"></div>
         <div id="osd-seek-hint" class="osd-seek-hint is-hidden">Left / Right to seek</div>
+      </div>
+
+      <!-- Up-next card (ember-ui/src/osd/upnext.rs) -->
+      <div id="upnext-card" class="upnext is-hidden">
+        <div id="upnext-thumb" class="upnext-thumb"></div>
+        <div class="upnext-body">
+          <div class="upnext-label">Up next</div>
+          <div id="upnext-title" class="upnext-title"></div>
+          <div id="upnext-show" class="upnext-show"></div>
+          <div id="upnext-count" class="upnext-count"></div>
+          <div class="upnext-btns">
+            <div class="upnext-btn" data-upnext="0">Play now</div>
+            <div class="upnext-btn" data-upnext="1">Cancel</div>
+          </div>
+        </div>
       </div>
 
       <div id="player-toast" class="toast is-hidden"></div>
