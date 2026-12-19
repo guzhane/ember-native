@@ -255,7 +255,7 @@ my list / progress, and `next` for sample episodes, so the web UI is testable on
   profiles, progress/my list don't leak); Jellyfin movie/episode history + derived watched;
   `next_episode` for both sources incl. season rollover and last episode; PIN set/check/clear;
   delete profile cascade; cannot delete profile 1.
-- `ember-web` tests for header extraction (missing/invalid/unknown → default), profile
+- `ember-web` tests for the `profile` query param (missing → default; invalid/unknown → 404), profile
   endpoints, PIN 403, `PlayDto.next/autoplay`.
 - Web: headless Chromium against `ember-web --sample` driving keys: picker → PIN → Home; play a
   sample episode, fake near-end time, card appears, countdown advances, Cancel hides it.

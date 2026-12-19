@@ -273,6 +273,83 @@ pub struct PlayDto {
     pub item: ItemRefDto,
     pub subtitles: Vec<SubtitleDto>,
     pub can_find_subtitles: bool,
+    /// The active profile's Up-next autoplay setting; always false for live and movies.
+    pub autoplay: bool,
+    /// The episode after this one (episodes only); `None` at the end of a show.
+    pub next: Option<NextDto>,
+}
+
+/// The episode that autoplay would start next.
+#[derive(Clone, Debug, Serialize)]
+pub struct NextDto {
+    pub item: ItemRefDto,
+    /// Episode title (may be empty).
+    pub title: String,
+    /// `"S2 · E5"`.
+    pub label: String,
+    pub show_title: String,
+    /// `/api/art/{token}` URL, `None` when no thumb is known.
+    pub thumb: Option<String>,
+}
+
+/// `"S2 · E5"`.
+pub fn episode_label(season: i32, episode: i32) -> String {
+    format!("S{season} · E{episode}")
+}
+
+/// A household profile. PIN hashes are never sent.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileDto {
+    pub id: i64,
+    pub name: String,
+    /// Index into the 8-colour avatar palette.
+    pub color: u8,
+    pub has_pin: bool,
+    pub autoplay: bool,
+}
+
+impl From<&dm::Profile> for ProfileDto {
+    fn from(p: &dm::Profile) -> Self {
+        Self {
+            id: p.id.0,
+            name: p.name.clone(),
+            color: p.color,
+            has_pin: p.has_pin,
+            autoplay: p.autoplay,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CreateProfileReq {
+    pub name: String,
+    /// Palette index (taken modulo 8); the next palette colour when missing.
+    #[serde(default)]
+    pub color: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UpdateProfileReq {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<i64>,
+    #[serde(default)]
+    pub autoplay: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SetPinReq {
+    /// The current PIN; required when the profile has one.
+    #[serde(default)]
+    pub current: Option<String>,
+    /// New 4-digit PIN, or `""` to remove it.
+    pub pin: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UnlockReq {
+    pub pin: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -299,6 +376,10 @@ pub struct ProgressReq {
     pub event: String,
     #[serde(default)]
     pub play_session_id: String,
+    /// Autoplay is moving on to the next episode: mark this one finished whatever the
+    /// position (after recording it).
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

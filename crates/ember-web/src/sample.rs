@@ -1,68 +1,398 @@
 //! Built-in `--sample` data with parity to `ember-app/src/sample.rs`, enabling full
 //! API and LG webOS UI testing without real Jellyfin or Xtream credentials.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::art::ArtRegistry;
 use crate::dto::*;
-use ember_data::model::Programme;
+use ember_data::model::{Profile, ProfileId, Programme};
+use ember_data::store::{normalize_profile_name, valid_pin, ProfileError};
 
-/// Mutable overlay for interactive sample mode (My List toggles, watched marks).
+/// `(source, kind, id)` of a sample item.
+type Key = (String, String, String);
+
+fn key(source: &str, kind: &str, id: &str) -> Key {
+    (source.to_string(), kind.to_string(), id.to_string())
+}
+
+/// Same threshold as the store: at or past 92 % counts as watched.
+const DONE: f64 = 0.92;
+/// Positions under this many seconds are not remembered (as in the store).
+const MIN_POSITION: i64 = 30;
+
+/// A profile in sample mode; the PIN is kept plain (in memory only).
+#[derive(Clone, Debug)]
+struct SampleProfile {
+    id: i64,
+    name: String,
+    color: u8,
+    pin: String,
+    autoplay: bool,
+}
+
+impl SampleProfile {
+    fn to_profile(&self) -> Profile {
+        Profile {
+            id: ProfileId(self.id),
+            name: self.name.clone(),
+            color: self.color,
+            has_pin: !self.pin.is_empty(),
+            autoplay: self.autoplay,
+        }
+    }
+}
+
+/// One profile's watch state and My List in sample mode.
 #[derive(Default)]
+pub struct SampleUser {
+    pub my_list: HashSet<Key>,
+    pub watched: HashSet<Key>,
+    /// In-progress items: `(position, duration, update sequence)`.
+    pub progress: HashMap<Key, (i64, i64, u64)>,
+}
+
+impl SampleUser {
+    pub fn is_in_my_list(&self, source: &str, kind: &str, id: &str) -> bool {
+        self.my_list.contains(&key(source, kind, id))
+    }
+
+    pub fn is_watched(&self, source: &str, kind: &str, id: &str) -> bool {
+        self.watched.contains(&key(source, kind, id))
+    }
+
+    /// Resume position, when the item is in progress and not watched.
+    pub fn resume(&self, source: &str, kind: &str, id: &str) -> Option<(i64, i64)> {
+        let k = key(source, kind, id);
+        if self.watched.contains(&k) {
+            return None;
+        }
+        self.progress.get(&k).map(|&(pos, total, _)| (pos, total))
+    }
+}
+
+/// Mutable overlay for interactive sample mode: profiles, and per profile My List toggles,
+/// watched marks and playback progress.
 pub struct SampleState {
-    pub my_list: HashSet<(String, String, String)>,
-    pub watched: HashSet<(String, String, String)>,
-    pub unwatched: HashSet<(String, String, String)>,
+    profiles: Vec<SampleProfile>,
+    users: HashMap<i64, SampleUser>,
+    next_id: i64,
+    seq: u64,
+    empty: SampleUser,
+}
+
+impl Default for SampleState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SampleState {
+    /// One profile, `Home`, with the sample library's My List, watched marks and
+    /// Continue watching.
     pub fn new() -> Self {
-        let mut s = Self::default();
+        let mut s = Self {
+            profiles: vec![SampleProfile {
+                id: ProfileId::DEFAULT.0,
+                name: "Home".into(),
+                color: 0,
+                pin: String::new(),
+                autoplay: true,
+            }],
+            users: HashMap::new(),
+            next_id: 2,
+            seq: 0,
+            empty: SampleUser::default(),
+        };
+        let home = ProfileId::DEFAULT;
         for id in ["tx0", "tx1", "tx2", "tx3", "tx4", "tx5"] {
-            s.my_list
-                .insert(("trex".into(), "movie".into(), id.into()));
+            s.user_mut(home).my_list.insert(key("trex", "movie", id));
         }
-        s.watched.insert(("trex".into(), "movie".into(), "tx3".into()));
-        s.watched.insert(("trex".into(), "movie".into(), "tx7".into()));
+        for (src, kind, id) in [
+            ("trex", "movie", "tx3"),
+            ("trex", "movie", "tx7"),
+            ("jf", "episode", "jf-wb-s1e1"),
+            ("trex", "episode", "tx-show-1-s1e1"),
+            ("trex", "episode", "tx-show-2-s1e1"),
+        ] {
+            s.user_mut(home).watched.insert(key(src, kind, id));
+        }
+        // Oldest first: Continue watching lists the newest first.
+        for (src, kind, id, pos, total) in [
+            ("jf", "episode", "jf-wb-s1e2", 1240, EP_DURATION),
+            ("jf", "movie", "jf-vertigo", 3379, 128 * 60),
+            ("jf", "movie", "jf-saltburn", 1886, 131 * 60),
+        ] {
+            s.put_progress(home, key(src, kind, id), pos, total);
+        }
         s
     }
 
-    pub fn is_in_my_list(&self, source: &str, kind: &str, id: &str) -> bool {
-        self.my_list
-            .contains(&(source.to_string(), kind.to_string(), id.to_string()))
+    fn put_progress(&mut self, profile: ProfileId, k: Key, pos: i64, total: i64) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.user_mut(profile).progress.insert(k, (pos, total, seq));
     }
 
-    pub fn toggle_my_list(&mut self, source: &str, kind: &str, id: &str) -> bool {
-        let key = (source.to_string(), kind.to_string(), id.to_string());
-        if self.my_list.contains(&key) {
-            self.my_list.remove(&key);
+    /// `profile`'s state (empty for an unknown profile).
+    pub fn user(&self, profile: ProfileId) -> &SampleUser {
+        self.users.get(&profile.0).unwrap_or(&self.empty)
+    }
+
+    fn user_mut(&mut self, profile: ProfileId) -> &mut SampleUser {
+        self.users.entry(profile.0).or_default()
+    }
+
+    // ------------------------------------------------------------ profiles
+
+    pub fn profiles(&self) -> Vec<Profile> {
+        self.profiles.iter().map(SampleProfile::to_profile).collect()
+    }
+
+    pub fn profile(&self, id: ProfileId) -> Option<Profile> {
+        self.find(id).map(SampleProfile::to_profile)
+    }
+
+    fn find(&self, id: ProfileId) -> Option<&SampleProfile> {
+        self.profiles.iter().find(|p| p.id == id.0)
+    }
+
+    fn find_mut(&mut self, id: ProfileId) -> Result<&mut SampleProfile, ProfileError> {
+        self.profiles
+            .iter_mut()
+            .find(|p| p.id == id.0)
+            .ok_or(ProfileError::NotFound)
+    }
+
+    pub fn create_profile(&mut self, name: &str, color: u8) -> Result<Profile, ProfileError> {
+        let name = normalize_profile_name(name).ok_or(ProfileError::InvalidName)?;
+        let p = SampleProfile {
+            id: self.next_id,
+            name,
+            color: color % 8,
+            pin: String::new(),
+            autoplay: true,
+        };
+        self.next_id += 1;
+        self.profiles.push(p.clone());
+        Ok(p.to_profile())
+    }
+
+    pub fn rename_profile(&mut self, id: ProfileId, name: &str) -> Result<(), ProfileError> {
+        let name = normalize_profile_name(name).ok_or(ProfileError::InvalidName)?;
+        self.find_mut(id)?.name = name;
+        Ok(())
+    }
+
+    pub fn set_profile_color(&mut self, id: ProfileId, color: u8) -> Result<(), ProfileError> {
+        self.find_mut(id)?.color = color % 8;
+        Ok(())
+    }
+
+    pub fn set_profile_autoplay(&mut self, id: ProfileId, on: bool) -> Result<(), ProfileError> {
+        self.find_mut(id)?.autoplay = on;
+        Ok(())
+    }
+
+    pub fn set_profile_pin(&mut self, id: ProfileId, pin: Option<&str>) -> Result<(), ProfileError> {
+        let pin = match pin {
+            Some(p) if valid_pin(p) => p.to_string(),
+            Some(_) => return Err(ProfileError::InvalidPin),
+            None => String::new(),
+        };
+        self.find_mut(id)?.pin = pin;
+        Ok(())
+    }
+
+    /// True when `pin` unlocks the profile, or the profile has no PIN.
+    pub fn check_profile_pin(&self, id: ProfileId, pin: &str) -> Result<bool, ProfileError> {
+        let p = self.find(id).ok_or(ProfileError::NotFound)?;
+        Ok(p.pin.is_empty() || p.pin == pin)
+    }
+
+    pub fn delete_profile(&mut self, id: ProfileId) -> Result<(), ProfileError> {
+        if id == ProfileId::DEFAULT {
+            return Err(ProfileError::CannotDeleteDefault);
+        }
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.id != id.0);
+        if self.profiles.len() == before {
+            return Err(ProfileError::NotFound);
+        }
+        self.users.remove(&id.0);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ user state
+
+    pub fn toggle_my_list(&mut self, profile: ProfileId, source: &str, kind: &str, id: &str) -> bool {
+        let k = key(source, kind, id);
+        let list = &mut self.user_mut(profile).my_list;
+        if list.remove(&k) {
             false
         } else {
-            self.my_list.insert(key);
+            list.insert(k);
             true
         }
     }
 
-    pub fn set_watched(&mut self, source: &str, kind: &str, id: &str, w: bool) {
-        let key = (source.to_string(), kind.to_string(), id.to_string());
-        if w {
-            self.unwatched.remove(&key);
-            self.watched.insert(key);
-        } else {
-            self.watched.remove(&key);
-            self.unwatched.insert(key);
+    /// Watched marks the item (a show: all its episodes) finished; unwatched clears it.
+    pub fn set_watched(&mut self, profile: ProfileId, source: &str, kind: &str, id: &str, w: bool) {
+        let mut keys = vec![key(source, kind, id)];
+        if kind == "show" {
+            if let Some(show) = find_entry(source, kind, id) {
+                keys.extend(
+                    SAMPLE_EPS
+                        .iter()
+                        .map(|ep| key(source, "episode", &ep_id(show, ep))),
+                );
+            }
+        }
+        let user = self.user_mut(profile);
+        for k in keys {
+            user.progress.remove(&k);
+            if w {
+                user.watched.insert(k);
+            } else {
+                user.watched.remove(&k);
+            }
         }
     }
 
-    pub fn is_watched(&self, source: &str, kind: &str, id: &str, default: bool) -> bool {
-        let key = (source.to_string(), kind.to_string(), id.to_string());
-        if self.watched.contains(&key) {
-            true
-        } else if self.unwatched.contains(&key) {
-            false
-        } else {
-            default
+    /// Playback progress, like `Store::record_progress` (+ `mark_finished` when `finished`).
+    pub fn record_progress(
+        &mut self,
+        profile: ProfileId,
+        source: &str,
+        kind: &str,
+        id: &str,
+        (pos, total): (i64, i64),
+        finished: bool,
+    ) {
+        if kind == "show" {
+            return;
         }
+        let k = key(source, kind, id);
+        if total > 0 && pos >= MIN_POSITION {
+            if pos as f64 / total as f64 >= DONE {
+                let user = self.user_mut(profile);
+                user.progress.remove(&k);
+                user.watched.insert(k.clone());
+            } else {
+                self.user_mut(profile).watched.remove(&k);
+                self.put_progress(profile, k.clone(), pos, total);
+            }
+        }
+        if finished {
+            let user = self.user_mut(profile);
+            user.progress.remove(&k);
+            user.watched.insert(k);
+        }
+    }
+}
+
+/// One episode of every sample show: 3 in season 1, 2 in season 2.
+struct SampleEp {
+    season: i32,
+    episode: i32,
+    title: &'static str,
+    plot: &'static str,
+    thumb: &'static str,
+}
+
+const SAMPLE_EPS: &[SampleEp] = &[
+    SampleEp {
+        season: 1,
+        episode: 1,
+        title: "Arrival",
+        plot: "The mayor welcomes the first wave of visitors to Widow's Bay.",
+        thumb: "ep0.jpg",
+    },
+    SampleEp {
+        season: 1,
+        episode: 2,
+        title: "Low Tide",
+        plot: "Strange lights appear beyond the breakwater as storms roll in.",
+        thumb: "ep1.jpg",
+    },
+    SampleEp {
+        season: 1,
+        episode: 3,
+        title: "Harbor Bell",
+        plot: "A century-old diary hints at why the lighthouse was sealed.",
+        thumb: "ep2.jpg",
+    },
+    SampleEp {
+        season: 2,
+        episode: 1,
+        title: "Undertow",
+        plot: "A new season opens with the town divided over the summer festival.",
+        thumb: "ep1.jpg",
+    },
+    SampleEp {
+        season: 2,
+        episode: 2,
+        title: "Lantern Night",
+        plot: "The festival lanterns are lit and something answers from the sea.",
+        thumb: "ep0.jpg",
+    },
+];
+
+/// Sample episode length in seconds.
+const EP_DURATION: i64 = 3120;
+
+fn sample_seasons() -> Vec<i32> {
+    let mut s: Vec<i32> = SAMPLE_EPS.iter().map(|e| e.season).collect();
+    s.dedup();
+    s
+}
+
+/// Episode id: `<show prefix>-s<season>e<episode>` (`jf-wb-s1e2`, `tx-show-1-s2e1`).
+fn ep_id(show: &SampleEntry, ep: &SampleEp) -> String {
+    let prefix = if show.id == "jf-widows-bay" {
+        "jf-wb"
+    } else {
+        show.id
+    };
+    format!("{prefix}-s{}e{}", ep.season, ep.episode)
+}
+
+/// The show and index into [`SAMPLE_EPS`] of a sample episode id.
+fn find_episode(source: &str, id: &str) -> Option<(&'static SampleEntry, usize)> {
+    JF_SHOWS
+        .iter()
+        .chain(TREX_SHOWS.iter())
+        .filter(|s| s.source == source)
+        .find_map(|show| {
+            SAMPLE_EPS
+                .iter()
+                .position(|ep| ep_id(show, ep) == id)
+                .map(|i| (show, i))
+        })
+}
+
+fn ep_ref(show: &SampleEntry, ep: &SampleEp) -> ItemRefDto {
+    ItemRefDto {
+        source: show.source.into(),
+        kind: "episode".into(),
+        id: ep_id(show, ep),
+    }
+}
+
+fn left(pos: i64, total: i64) -> String {
+    let mins = ((total - pos).max(0) + 59) / 60;
+    let (h, m) = (mins / 60, mins % 60);
+    if h > 0 {
+        format!("{h}h {m}m left")
+    } else {
+        format!("{m}m left")
+    }
+}
+
+fn progress_of(resume: Option<(i64, i64)>) -> (i64, f32) {
+    match resume {
+        Some((pos, total)) if total > 0 => (pos, (pos as f32 / total as f32).clamp(0.0, 1.0)),
+        Some((pos, _)) => (pos, 0.0),
+        None => (0, 0.0),
     }
 }
 
@@ -477,7 +807,8 @@ fn find_entry(source: &str, kind: &str, id: &str) -> Option<&'static SampleEntry
 
 fn fmt_meta(e: &SampleEntry) -> String {
     if e.kind == "show" {
-        format!("{} · 1 season · {}", e.year, e.genres)
+        let n = sample_seasons().len();
+        format!("{} · {n} seasons · {}", e.year, e.genres)
     } else {
         let h = e.runtime_mins / 60;
         let m = e.runtime_mins % 60;
@@ -492,7 +823,7 @@ fn fmt_meta(e: &SampleEntry) -> String {
     }
 }
 
-pub fn home(dir: &str, sample: &SampleState, art: &mut ArtRegistry) -> HomeDto {
+pub fn home(dir: &str, sample: &SampleUser, art: &mut ArtRegistry) -> HomeDto {
     let spot_ids = [
         ("jf", "movie", "jf-saltburn"),
         ("trex", "movie", "tx-nobody2"),
@@ -528,53 +859,50 @@ pub fn home(dir: &str, sample: &SampleState, art: &mut ArtRegistry) -> HomeDto {
         })
         .collect();
 
-    let cont = vec![
-        CardDto {
-            item: ItemRefDto {
-                source: "jf".into(),
-                kind: "movie".into(),
-                id: "jf-saltburn".into(),
-            },
-            title: "Saltburn".into(),
-            sub: "1h 27m left".into(),
-            year: Some(2023),
-            image: art.register(&p(dir, "cont0.jpg")),
-            progress: 0.24,
-            watched: false,
-            episode: None,
-            rank: None,
-        },
-        CardDto {
-            item: ItemRefDto {
-                source: "jf".into(),
-                kind: "movie".into(),
-                id: "jf-vertigo".into(),
-            },
-            title: "Vertigo".into(),
-            sub: "1h 3m left".into(),
-            year: Some(1958),
-            image: art.register(&p(dir, "cont1.jpg")),
-            progress: 0.44,
-            watched: false,
-            episode: None,
-            rank: None,
-        },
-        CardDto {
-            item: ItemRefDto {
-                source: "jf".into(),
-                kind: "episode".into(),
-                id: "jf-wb-s1e2".into(),
-            },
-            title: "Widow's Bay".into(),
-            sub: "S1 · E2".into(),
-            year: Some(2026),
-            image: art.register(&p(dir, "ep2.jpg")),
-            progress: 0.40,
-            watched: false,
-            episode: Some((1, 2)),
-            rank: None,
-        },
-    ];
+    let mut in_progress: Vec<(&Key, &(i64, i64, u64))> = sample
+        .progress
+        .iter()
+        .filter(|(k, _)| !sample.watched.contains(*k))
+        .collect();
+    in_progress.sort_by_key(|e| std::cmp::Reverse(e.1 .2));
+    let cont: Vec<CardDto> = in_progress
+        .into_iter()
+        .filter_map(|((src, kind, id), &(pos, total, _))| {
+            let progress = progress_of(Some((pos, total))).1;
+            if kind == "episode" {
+                let (show, i) = find_episode(src, id)?;
+                let ep = &SAMPLE_EPS[i];
+                Some(CardDto {
+                    item: ep_ref(show, ep),
+                    title: show.title.into(),
+                    sub: episode_label(ep.season, ep.episode),
+                    year: Some(show.year),
+                    image: art.register(&p(dir, ep.thumb)),
+                    progress,
+                    watched: false,
+                    episode: Some((ep.season, ep.episode)),
+                    rank: None,
+                })
+            } else {
+                let e = find_entry(src, kind, id)?;
+                Some(CardDto {
+                    item: ItemRefDto {
+                        source: e.source.into(),
+                        kind: e.kind.into(),
+                        id: e.id.into(),
+                    },
+                    title: e.title.into(),
+                    sub: left(pos, total),
+                    year: Some(e.year),
+                    image: art.register(&p(dir, e.backdrop)),
+                    progress,
+                    watched: false,
+                    episode: None,
+                    rank: None,
+                })
+            }
+        })
+        .collect();
 
     let trending: Vec<CardDto> = TREX_MOVIES
         .iter()
@@ -590,7 +918,7 @@ pub fn home(dir: &str, sample: &SampleState, art: &mut ArtRegistry) -> HomeDto {
             year: Some(e.year),
             image: art.register(&p(dir, e.poster)),
             progress: 0.0,
-            watched: sample.is_watched(e.source, e.kind, e.id, false),
+            watched: sample.is_watched(e.source, e.kind, e.id),
             episode: None,
             rank: Some(i as u32 + 1),
         })
@@ -609,7 +937,7 @@ pub fn home(dir: &str, sample: &SampleState, art: &mut ArtRegistry) -> HomeDto {
             year: Some(e.year),
             image: art.register(&p(dir, e.poster)),
             progress: 0.0,
-            watched: sample.is_watched(e.source, e.kind, e.id, false),
+            watched: sample.is_watched(e.source, e.kind, e.id),
             episode: None,
             rank: None,
         })
@@ -624,12 +952,14 @@ pub fn home(dir: &str, sample: &SampleState, art: &mut ArtRegistry) -> HomeDto {
             items: my_list_items,
         });
     }
-    rows.push(RowDto {
-        id: "continue".into(),
-        title: "Continue watching".into(),
-        kind: "landscape",
-        items: cont,
-    });
+    if !cont.is_empty() {
+        rows.push(RowDto {
+            id: "continue".into(),
+            title: "Continue watching".into(),
+            kind: "landscape",
+            items: cont,
+        });
+    }
     rows.push(RowDto {
         id: "trex_movie_trend".into(),
         title: "Trending movies".into(),
@@ -642,7 +972,7 @@ pub fn home(dir: &str, sample: &SampleState, art: &mut ArtRegistry) -> HomeDto {
 
 pub fn jellyfin_wall(
     dir: &str,
-    sample: &SampleState,
+    sample: &SampleUser,
     art: &mut ArtRegistry,
     kind: &str,
     sort: &str,
@@ -666,7 +996,7 @@ pub fn jellyfin_wall(
         .skip(offset)
         .take(limit)
         .map(|(i, e)| {
-            let watched = sample.is_watched(e.source, e.kind, e.id, false);
+            let watched = sample.is_watched(e.source, e.kind, e.id);
             let tag = if sort == "date_added" && i < 8 && !watched {
                 "new".into()
             } else {
@@ -697,7 +1027,7 @@ pub fn jellyfin_wall(
 
 pub fn trex_browse(
     dir: &str,
-    sample: &SampleState,
+    sample: &SampleUser,
     art: &mut ArtRegistry,
     kind: &str,
 ) -> TrexBrowseDto {
@@ -717,7 +1047,7 @@ pub fn trex_browse(
             title: e.title.into(),
             year: Some(e.year),
             image: art.register(&p(dir, e.poster)),
-            watched: sample.is_watched(e.source, e.kind, e.id, false),
+            watched: sample.is_watched(e.source, e.kind, e.id),
             tag: String::new(),
             rank: None,
         })
@@ -734,7 +1064,7 @@ pub fn trex_browse(
             title: e.title.into(),
             year: Some(e.year),
             image: art.register(&p(dir, e.poster)),
-            watched: sample.is_watched(e.source, e.kind, e.id, false),
+            watched: sample.is_watched(e.source, e.kind, e.id),
             tag: String::new(),
             rank: Some(i as u32 + 1),
         })
@@ -766,7 +1096,7 @@ pub fn trex_browse(
 
 pub fn trex_search(
     dir: &str,
-    sample: &SampleState,
+    sample: &SampleUser,
     art: &mut ArtRegistry,
     q: &ember_data::model::TrexQuery,
 ) -> TrexSearchDto {
@@ -807,7 +1137,7 @@ pub fn trex_search(
             title: e.title.into(),
             year: Some(e.year),
             image: art.register(&p(dir, e.poster)),
-            watched: sample.is_watched(e.source, e.kind, e.id, false),
+            watched: sample.is_watched(e.source, e.kind, e.id),
             tag: String::new(),
             rank: None,
         })
@@ -821,68 +1151,63 @@ pub fn trex_search(
 
 pub fn episodes(
     dir: &str,
-    sample: &SampleState,
+    sample: &SampleUser,
     art: &mut ArtRegistry,
     source: &str,
     id: &str,
     season: i32,
 ) -> EpisodesDto {
-    if season != 1 {
-        return EpisodesDto {
-            season,
-            episodes: Vec::new(),
-        };
-    }
-    let prefix = if source == "jf" && id == "jf-widows-bay" {
-        "jf-wb"
-    } else {
-        id
+    let list = match find_entry(source, "show", id) {
+        Some(show) => SAMPLE_EPS
+            .iter()
+            .filter(|ep| ep.season == season)
+            .map(|ep| episode_dto(dir, sample, art, show, ep))
+            .collect(),
+        None => Vec::new(),
     };
-    let eps = [
-        (1, "Arrival", "The mayor welcomes the first wave of visitors to Widow's Bay.", "ep0.jpg", true, 0),
-        (2, "Low Tide", "Strange lights appear beyond the breakwater as storms roll in.", "ep1.jpg", false, 1240),
-        (3, "Harbor Bell", "A century-old diary hints at why the lighthouse was sealed.", "ep2.jpg", false, 0),
-    ];
-    let list = eps
-        .iter()
-        .map(|(num, title, plot, thumb, def_w, resume)| {
-            let ep_id = format!("{prefix}-s1e{num}");
-            let watched = sample.is_watched(source, "episode", &ep_id, *def_w);
-            let duration = 3120i64;
-            let resume_secs = if watched { 0 } else { *resume };
-            let progress = if resume_secs > 0 {
-                (resume_secs as f32 / duration as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            EpisodeDto {
-                item: ItemRefDto {
-                    source: source.into(),
-                    kind: "episode".into(),
-                    id: ep_id,
-                },
-                season: 1,
-                episode: *num,
-                title: (*title).into(),
-                plot: (*plot).into(),
-                thumb: art.register(&p(dir, thumb)),
-                duration_secs: duration,
-                watched,
-                resume_secs,
-                progress,
-                fileinfo: "1080p · Dolby Digital 5.1".into(),
-            }
-        })
-        .collect();
     EpisodesDto {
         season,
         episodes: list,
     }
 }
 
+fn episode_dto(
+    dir: &str,
+    sample: &SampleUser,
+    art: &mut ArtRegistry,
+    show: &SampleEntry,
+    ep: &SampleEp,
+) -> EpisodeDto {
+    let item = ep_ref(show, ep);
+    let watched = sample.is_watched(&item.source, "episode", &item.id);
+    let (resume_secs, progress) = progress_of(sample.resume(&item.source, "episode", &item.id));
+    EpisodeDto {
+        item,
+        season: ep.season,
+        episode: ep.episode,
+        title: ep.title.into(),
+        plot: ep.plot.into(),
+        thumb: art.register(&p(dir, ep.thumb)),
+        duration_secs: EP_DURATION,
+        watched,
+        resume_secs,
+        progress,
+        fileinfo: "1080p · Dolby Digital 5.1".into(),
+    }
+}
+
+/// The episode Play starts for a show: the first not watched (in progress or not), else
+/// the first.
+fn show_play_target(sample: &SampleUser, show: &SampleEntry) -> usize {
+    SAMPLE_EPS
+        .iter()
+        .position(|ep| !sample.is_watched(show.source, "episode", &ep_id(show, ep)))
+        .unwrap_or(0)
+}
+
 pub fn details(
     dir: &str,
-    sample: &SampleState,
+    sample: &SampleUser,
     art: &mut ArtRegistry,
     source: &str,
     kind: &str,
@@ -890,34 +1215,35 @@ pub fn details(
 ) -> Option<DetailsDto> {
     let e = find_entry(source, kind, id)?;
     let is_show = e.kind == "show";
-    let seasons = if is_show { vec![1] } else { Vec::new() };
+    let seasons = if is_show { sample_seasons() } else { Vec::new() };
     let eps = if is_show {
         episodes(dir, sample, art, source, id, 1).episodes
     } else {
         Vec::new()
     };
     let (play_label, play, resume_secs, progress) = if is_show {
-        if let Some(ep) = eps.iter().find(|ep| !ep.watched) {
-            let verb = if ep.resume_secs > 0 { "Resume" } else { "Play" };
-            (
-                format!("{verb} S{} · E{}", ep.season, ep.episode),
-                Some(ep.item.clone()),
-                ep.resume_secs,
-                ep.progress,
-            )
-        } else {
-            ("Play".into(), eps.first().map(|ep| ep.item.clone()), 0, 0.0)
-        }
-    } else {
+        let ep = &SAMPLE_EPS[show_play_target(sample, e)];
+        let item = ep_ref(e, ep);
+        let resume = sample.resume(&item.source, "episode", &item.id);
+        let (resume_secs, progress) = progress_of(resume);
+        let verb = if resume_secs > 0 { "Resume" } else { "Play" };
         (
-            "Play".into(),
+            format!("{verb} {}", episode_label(ep.season, ep.episode)),
+            Some(item),
+            resume_secs,
+            progress,
+        )
+    } else {
+        let (resume_secs, progress) = progress_of(sample.resume(e.source, e.kind, e.id));
+        (
+            if resume_secs > 0 { "Resume" } else { "Play" }.into(),
             Some(ItemRefDto {
                 source: e.source.into(),
                 kind: e.kind.into(),
                 id: e.id.into(),
             }),
-            0,
-            0.0,
+            resume_secs,
+            progress,
         )
     };
     Some(DetailsDto {
@@ -945,7 +1271,7 @@ pub fn details(
         } else {
             art.register(&p(dir, e.logo))
         },
-        watched: sample.is_watched(e.source, e.kind, e.id, false),
+        watched: sample.is_watched(e.source, e.kind, e.id),
         resume_secs,
         progress,
         in_my_list: sample.is_in_my_list(e.source, e.kind, e.id),
@@ -1057,7 +1383,15 @@ pub fn live_group(id: &str) -> Option<LiveGroupDetailDto> {
     })
 }
 
-pub fn play(source: &str, kind: &str, id: &str, play_session_id: String) -> Option<PlayDto> {
+/// `/api/play` in sample mode, for `profile` (its autoplay setting and resume positions).
+pub fn play(
+    dir: &str,
+    sample: &SampleState,
+    profile: ProfileId,
+    art: &mut ArtRegistry,
+    (source, kind, id): (&str, &str, &str),
+    play_session_id: String,
+) -> Option<PlayDto> {
     if source == "live" {
         let sid = id.parse::<i64>().ok()?;
         let ch = sample_channels().into_iter().find(|c| c.0 == sid)?;
@@ -1077,56 +1411,73 @@ pub fn play(source: &str, kind: &str, id: &str, play_session_id: String) -> Opti
             },
             subtitles: Vec::new(),
             can_find_subtitles: false,
+            autoplay: false,
+            next: None,
         });
     }
-    let e = find_entry(source, kind, id);
-    let (play_kind, play_id, title, fileinfo, dur) = match e {
-        Some(e) if e.kind == "show" => (
-            "episode".to_string(),
-            format!("{}-s1e1", e.id),
-            format!("{} S1 · E1", e.title),
-            e.fileinfo.to_string(),
-            e.runtime_mins * 60,
-        ),
-        Some(e) => (
-            e.kind.to_string(),
-            e.id.to_string(),
-            e.title.to_string(),
-            e.fileinfo.to_string(),
-            e.runtime_mins * 60,
-        ),
-        None if kind == "episode" => (
-            "episode".to_string(),
-            id.to_string(),
-            "Sample Episode".to_string(),
-            "1080p · Dolby Digital 5.1".to_string(),
-            3120,
-        ),
-        None => return None,
+    let user = sample.user(profile);
+    let autoplay_on = sample.profile(profile).is_some_and(|p| p.autoplay);
+    let episode = match kind {
+        "show" => find_entry(source, kind, id).map(|show| (show, show_play_target(user, show))),
+        "episode" => Some(find_episode(source, id)?),
+        _ => None,
+    };
+    let (item, title, fileinfo, dur, next) = match episode {
+        Some((show, i)) => {
+            let ep = &SAMPLE_EPS[i];
+            let next = SAMPLE_EPS.get(i + 1).map(|n| NextDto {
+                item: ep_ref(show, n),
+                title: n.title.into(),
+                label: episode_label(n.season, n.episode),
+                show_title: show.title.into(),
+                thumb: Some(art.register(&p(dir, n.thumb))).filter(|t| !t.is_empty()),
+            });
+            (
+                ep_ref(show, ep),
+                format!("{} {}", show.title, episode_label(ep.season, ep.episode)),
+                show.fileinfo.to_string(),
+                EP_DURATION,
+                next,
+            )
+        }
+        None => {
+            let e = find_entry(source, kind, id).filter(|e| e.kind == "movie")?;
+            (
+                ItemRefDto {
+                    source: e.source.into(),
+                    kind: e.kind.into(),
+                    id: e.id.into(),
+                },
+                e.title.to_string(),
+                e.fileinfo.to_string(),
+                e.runtime_mins * 60,
+                None,
+            )
+        }
     };
     let (url, fallback_url) = match source {
         "jf" => (
-            format!("/stream/jf/{play_id}"),
-            Some(format!("/stream/jf/{play_id}/hls")),
+            format!("/stream/jf/{}", item.id),
+            Some(format!("/stream/jf/{}/hls", item.id)),
         ),
-        "trex" => (format!("/stream/trex/{play_kind}/{play_id}"), None),
+        "trex" => (format!("/stream/trex/{}/{}", item.kind, item.id), None),
         _ => return None,
     };
+    let resume_secs = progress_of(user.resume(&item.source, &item.kind, &item.id)).0;
+    let autoplay = autoplay_on && item.kind == "episode";
     Some(PlayDto {
         url,
         fallback_url,
         live: false,
         title,
         fileinfo,
-        resume_secs: 0,
+        resume_secs,
         duration_secs: dur,
         play_session_id,
-        item: ItemRefDto {
-            source: source.into(),
-            kind: play_kind,
-            id: play_id,
-        },
+        item,
         subtitles: Vec::new(),
         can_find_subtitles: false,
+        autoplay,
+        next,
     })
 }

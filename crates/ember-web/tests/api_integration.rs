@@ -326,7 +326,7 @@ async fn cors_and_options_preflight() {
     );
     assert_eq!(
         pre.headers().get("access-control-allow-methods").unwrap(),
-        "GET, POST, OPTIONS"
+        "GET, POST, DELETE, OPTIONS"
     );
     assert_eq!(
         pre.headers().get("access-control-allow-headers").unwrap(),

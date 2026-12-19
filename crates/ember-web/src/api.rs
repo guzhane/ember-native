@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -14,17 +16,87 @@ use ember_data::clients::opensubtitles::OpenSubtitles;
 use ember_data::clients::xtream::parse_series_info;
 use ember_data::model as dm;
 use ember_data::model::ProfileId;
+use ember_data::store::{ProfileError, Store, StoreError};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::art::serve_art;
 use crate::dto::*;
-use crate::sample;
+use crate::sample::{self, SampleState};
 use crate::state::AppState;
 use crate::system;
 
 fn json_err(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+// ------------------------------------------------------------------ active profile
+
+/// The profile a request acts for, from the `profile=<id>` query parameter (a query
+/// parameter, not a header, so plain GETs need no CORS preflight). Missing →
+/// [`ProfileId::DEFAULT`] (older clients); unparsable or unknown → `404
+/// {"error":"unknown_profile"}`, so the client reopens its picker rather than writing into
+/// another profile. Reads only `profile`, so it sits next to the handlers' own `Query<…>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveProfile(pub ProfileId);
+
+#[derive(Deserialize)]
+struct ProfileParam {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+/// The explicit `profile` id of a request URI: `Ok(None)` when absent, `Err(())` when it is
+/// not a number (or the query does not parse).
+fn profile_param(uri: &axum::http::Uri) -> Result<Option<ProfileId>, ()> {
+    let q = Query::<ProfileParam>::try_from_uri(uri).map_err(|_| ())?;
+    match q.0.profile {
+        None => Ok(None),
+        Some(v) => v.trim().parse::<i64>().map(|id| Some(ProfileId(id))).map_err(|_| ()),
+    }
+}
+
+impl FromRequestParts<Arc<AppState>> for ActiveProfile {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let unknown = || json_err(StatusCode::NOT_FOUND, "unknown_profile");
+        let id = match profile_param(&parts.uri) {
+            Ok(None) => return Ok(ActiveProfile(ProfileId::DEFAULT)),
+            Ok(Some(id)) => id,
+            Err(()) => return Err(unknown()),
+        };
+        let exists = if state.sample {
+            let s = state.sample_state.lock().unwrap_or_else(|e| e.into_inner());
+            s.profile(id).is_some()
+        } else {
+            let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            match store.profile(id) {
+                Ok(p) => p.is_some(),
+                Err(e) => {
+                    eprintln!("ember-web: profile lookup: {e}");
+                    return Err(json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "store read failed",
+                    ));
+                }
+            }
+        };
+        if exists {
+            Ok(ActiveProfile(id))
+        } else {
+            Err(unknown())
+        }
+    }
+}
+
+/// Whether marking a Jellyfin item (un)watched is also sent to the Jellyfin server: only for
+/// the owner profile ([`ProfileId::DEFAULT`]); other profiles' watch state stays local.
+pub fn sync_played_remotely(profile: ProfileId, source: dm::Source) -> bool {
+    source == dm::Source::Jellyfin && profile == ProfileId::DEFAULT
 }
 
 // ------------------------------------------------------------------ /api/health
@@ -80,16 +152,24 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
 
 // ------------------------------------------------------------------ /api/home
 
-pub async fn home(State(state): State<Arc<AppState>>) -> Response {
+pub async fn home(
+    State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
+) -> Response {
     if state.sample {
         let sample_state = state.sample_state.lock().unwrap_or_else(|e| e.into_inner());
         let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
-        return Json(sample::home(&state.sample_dir, &sample_state, &mut art)).into_response();
+        return Json(sample::home(
+            &state.sample_dir,
+            sample_state.user(profile),
+            &mut art,
+        ))
+        .into_response();
     }
     let data = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.home(ProfileId::DEFAULT)
+        store.home(profile)
     };
     let home = match data {
         Ok(h) => h,
@@ -181,6 +261,7 @@ fn default_added() -> String {
 
 pub async fn jellyfin(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Query(q): Query<JellyfinQuery>,
 ) -> Response {
     let limit = q.limit.clamp(1, 256);
@@ -200,7 +281,7 @@ pub async fn jellyfin(
         let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
         return Json(sample::jellyfin_wall(
             &state.sample_dir,
-            &sample_state,
+            sample_state.user(profile),
             &mut art,
             kind.as_str(),
             sort_str,
@@ -212,7 +293,7 @@ pub async fn jellyfin(
     let cards = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.jellyfin_wall(ProfileId::DEFAULT, kind, wall_sort)
+        store.jellyfin_wall(profile, kind, wall_sort)
     };
     let cards = match cards {
         Ok(c) => c,
@@ -264,6 +345,7 @@ pub struct TrexBrowseQuery {
 
 pub async fn trex_browse(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Query(q): Query<TrexBrowseQuery>,
 ) -> Response {
     let kind = match q.kind.as_str() {
@@ -276,7 +358,7 @@ pub async fn trex_browse(
         let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
         return Json(sample::trex_browse(
             &state.sample_dir,
-            &sample_state,
+            sample_state.user(profile),
             &mut art,
             kind.as_str(),
         ))
@@ -285,7 +367,7 @@ pub async fn trex_browse(
     let data = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        let rows = store.trex_browse(ProfileId::DEFAULT, kind);
+        let rows = store.trex_browse(profile, kind);
         let cats = store.trex_categories(kind);
         let years = store.trex_years(kind);
         match (rows, cats, years) {
@@ -361,6 +443,7 @@ pub struct TrexSearchQuery {
 
 pub async fn trex_search(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Query(q): Query<TrexSearchQuery>,
 ) -> Response {
     let kind = match q.kind.as_str() {
@@ -401,7 +484,7 @@ pub async fn trex_search(
         let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
         return Json(sample::trex_search(
             &state.sample_dir,
-            &sample_state,
+            sample_state.user(profile),
             &mut art,
             &dq,
         ))
@@ -411,7 +494,7 @@ pub async fn trex_search(
     let page = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.trex_search(ProfileId::DEFAULT, &dq)
+        store.trex_search(profile, &dq)
     };
     let page = match page {
         Ok(p) => p,
@@ -618,6 +701,7 @@ fn map_episode(e: &dm::Episode, art: &mut crate::art::ArtRegistry) -> EpisodeDto
 
 pub async fn info(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Path((source_str, kind_str, id)): Path<(String, String, String)>,
 ) -> Response {
     if state.sample {
@@ -625,7 +709,7 @@ pub async fn info(
         let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
         return match sample::details(
             &state.sample_dir,
-            &sample_state,
+            sample_state.user(profile),
             &mut art,
             &source_str,
             &kind_str,
@@ -645,7 +729,7 @@ pub async fn info(
     let (details, completely_missing) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        let d = match store.details(ProfileId::DEFAULT, &item_ref) {
+        let d = match store.details(profile, &item_ref) {
             Ok(Some(d)) => d,
             Ok(None) => return json_err(StatusCode::NOT_FOUND, "item not found"),
             Err(e) => {
@@ -689,7 +773,7 @@ pub async fn info(
                 let _ = tokio::time::timeout(Duration::from_millis(1500), rx).await;
                 let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
                 store
-                    .details(ProfileId::DEFAULT, &item_ref)
+                    .details(profile, &item_ref)
                     .ok()
                     .flatten()
                     .unwrap_or(details)
@@ -706,7 +790,7 @@ pub async fn info(
     let first_season_eps = if let Some(&s1) = details.seasons.first() {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store
-            .episodes(ProfileId::DEFAULT, &details.item, s1)
+            .episodes(profile, &details.item, s1)
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -755,6 +839,7 @@ pub async fn info(
 
 pub async fn episodes(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Path((source_str, id, season)): Path<(String, String, i32)>,
 ) -> Response {
     if state.sample {
@@ -762,7 +847,7 @@ pub async fn episodes(
         let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
         return Json(sample::episodes(
             &state.sample_dir,
-            &sample_state,
+            sample_state.user(profile),
             &mut art,
             &source_str,
             &id,
@@ -777,7 +862,7 @@ pub async fn episodes(
     let eps = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.episodes(ProfileId::DEFAULT, &show, season)
+        store.episodes(profile, &show, season)
     };
     let eps = match eps {
         Ok(e) => e,
@@ -970,11 +1055,21 @@ async fn fetch_jf_subtitles(state: &AppState, item_id: &str) -> Vec<SubtitleDto>
 
 pub async fn play(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Path((source_str, kind_str, id)): Path<(String, String, String)>,
 ) -> Response {
     let play_session_id = state.next_play_session_id();
     if state.sample {
-        return match sample::play(&source_str, &kind_str, &id, play_session_id) {
+        let sample_state = state.sample_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
+        return match sample::play(
+            &state.sample_dir,
+            &sample_state,
+            profile,
+            &mut art,
+            (&source_str, &kind_str, &id),
+            play_session_id,
+        ) {
             Some(dto) => Json(dto).into_response(),
             None => json_err(StatusCode::NOT_FOUND, "item not found"),
         };
@@ -1021,6 +1116,8 @@ pub async fn play(
             },
             subtitles: Vec::new(),
             can_find_subtitles: false,
+            autoplay: false,
+            next: None,
         })
         .into_response();
     }
@@ -1034,21 +1131,31 @@ pub async fn play(
     let resolved = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        match store.play_target(ProfileId::DEFAULT, &req_ref) {
+        match store.play_target(profile, &req_ref) {
             Ok(Some(t)) => {
                 let fileinfo = store
-                    .details(ProfileId::DEFAULT, &t.item)
+                    .details(profile, &t.item)
                     .ok()
                     .flatten()
                     .map(|d| d.fileinfo)
                     .unwrap_or_default();
-                Ok(Some((t, fileinfo)))
+                let (autoplay, next) = if t.item.kind == dm::Kind::Episode {
+                    let on = store.profile(profile).ok().flatten().is_some_and(|p| p.autoplay);
+                    let next = store.next_episode(&t.item).unwrap_or_else(|e| {
+                        eprintln!("ember-web: next_episode: {e}");
+                        None
+                    });
+                    (on, next)
+                } else {
+                    (false, None)
+                };
+                Ok(Some((t, fileinfo, autoplay, next)))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         }
     };
-    let (target, fileinfo) = match resolved {
+    let (target, fileinfo, autoplay, next) = match resolved {
         Ok(Some(v)) => v,
         Ok(None) => return json_err(StatusCode::NOT_FOUND, "item not playable"),
         Err(e) => {
@@ -1078,6 +1185,19 @@ pub async fn play(
     };
 
     let can_find_subtitles = matches!(target.item.kind, dm::Kind::Movie | dm::Kind::Episode);
+    let next = next.map(|n| {
+        let mut art = state.art.lock().unwrap_or_else(|e| e.into_inner());
+        NextDto {
+            item: ItemRefDto::from(&n.item),
+            title: n.title,
+            label: episode_label(n.season, n.episode),
+            show_title: n.show_title,
+            thumb: n
+                .thumb
+                .map(|t| art.register(&t))
+                .filter(|t| !t.is_empty()),
+        }
+    });
 
     Json(PlayDto {
         url,
@@ -1091,6 +1211,8 @@ pub async fn play(
         item: ItemRefDto::from(&target.item),
         subtitles,
         can_find_subtitles,
+        autoplay,
+        next,
     })
     .into_response()
 }
@@ -1352,9 +1474,21 @@ pub async fn art(State(state): State<Arc<AppState>>, Path(token): Path<String>) 
 
 pub async fn progress(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Json(body): Json<ProgressReq>,
 ) -> Response {
+    let pos = body.position_secs.max(0.0) as i64;
+    let total = body.duration_secs.max(0.0) as i64;
     if state.sample {
+        let mut s = state.sample_state.lock().unwrap_or_else(|e| e.into_inner());
+        s.record_progress(
+            profile,
+            &body.source,
+            &body.kind,
+            &body.id,
+            (pos, total),
+            body.finished,
+        );
         return Json(OkDto { ok: true }).into_response();
     }
     let (Some(source), Some(kind)) = (
@@ -1365,47 +1499,48 @@ pub async fn progress(
     };
     let item_ref = dm::ItemRef::new(source, kind, body.id.clone());
 
-    match source {
-        dm::Source::Trex => {
-            let res = {
-                let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-                store.record_progress(
-                    ProfileId::DEFAULT,
-                    &item_ref,
-                    body.position_secs.max(0.0) as i64,
-                    body.duration_secs.max(0.0) as i64,
-                )
+    // Local history for both sources; mark_finished must be the last write (record_progress
+    // recomputes `finished` from the position).
+    let res = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .record_progress(profile, &item_ref, pos, total)
+            .and_then(|_| {
+                if body.finished {
+                    store.mark_finished(profile, &item_ref)
+                } else {
+                    Ok(())
+                }
+            })
+    };
+    if let Err(e) = res {
+        eprintln!("ember-web: record_progress: {e}");
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "store write failed");
+    }
+
+    // Jellyfin session reports keep its transcode sessions alive.
+    if source == dm::Source::Jellyfin && !state.no_report {
+        if let Some(jf) = state.jellyfin.clone() {
+            let report = PlaybackReport {
+                item_id: body.id.clone(),
+                position_secs: body.position_secs.max(0.0),
+                paused: body.paused,
+                play_session_id: if body.play_session_id.is_empty() {
+                    state.next_play_session_id()
+                } else {
+                    body.play_session_id.clone()
+                },
+            };
+            let res = match body.event.to_ascii_lowercase().as_str() {
+                "start" => jf.report_start(&report).await,
+                "stop" | "stopped" => jf.report_stopped(&report).await,
+                _ => jf.report_progress(&report).await,
             };
             if let Err(e) = res {
-                eprintln!("ember-web: record_progress: {e}");
-                return json_err(StatusCode::INTERNAL_SERVER_ERROR, "store write failed");
-            }
-        }
-        dm::Source::Jellyfin => {
-            if !state.no_report {
-                if let Some(jf) = state.jellyfin.clone() {
-                    let report = PlaybackReport {
-                        item_id: body.id.clone(),
-                        position_secs: body.position_secs.max(0.0),
-                        paused: body.paused,
-                        play_session_id: if body.play_session_id.is_empty() {
-                            state.next_play_session_id()
-                        } else {
-                            body.play_session_id.clone()
-                        },
-                    };
-                    let res = match body.event.to_ascii_lowercase().as_str() {
-                        "start" => jf.report_start(&report).await,
-                        "stop" | "stopped" => jf.report_stopped(&report).await,
-                        _ => jf.report_progress(&report).await,
-                    };
-                    if let Err(e) = res {
-                        eprintln!(
-                            "ember-web: jellyfin playback report failed: {}",
-                            state.scrub(&e.to_string())
-                        );
-                    }
-                }
+                eprintln!(
+                    "ember-web: jellyfin playback report failed: {}",
+                    state.scrub(&e.to_string())
+                );
             }
         }
     }
@@ -1414,11 +1549,12 @@ pub async fn progress(
 
 pub async fn watched(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Json(body): Json<WatchedReq>,
 ) -> Response {
     if state.sample {
         let mut s = state.sample_state.lock().unwrap_or_else(|e| e.into_inner());
-        s.set_watched(&body.source, &body.kind, &body.id, body.watched);
+        s.set_watched(profile, &body.source, &body.kind, &body.id, body.watched);
         return Json(OkDto { ok: true }).into_response();
     }
     let (Some(source), Some(kind)) = (
@@ -1430,13 +1566,13 @@ pub async fn watched(
     let item_ref = dm::ItemRef::new(source, kind, body.id.clone());
     let res = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.mark_watched(ProfileId::DEFAULT, &item_ref, body.watched)
+        store.mark_watched(profile, &item_ref, body.watched)
     };
     if let Err(e) = res {
         eprintln!("ember-web: mark_watched: {e}");
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "store write failed");
     }
-    if source == dm::Source::Jellyfin && !state.no_report {
+    if sync_played_remotely(profile, source) && !state.no_report {
         if let Some(jf) = state.jellyfin.clone() {
             if let Err(e) = jf.set_played(&body.id, body.watched).await {
                 eprintln!(
@@ -1451,11 +1587,12 @@ pub async fn watched(
 
 pub async fn mylist(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Json(body): Json<MyListReq>,
 ) -> Response {
     if state.sample {
         let mut s = state.sample_state.lock().unwrap_or_else(|e| e.into_inner());
-        let in_my_list = s.toggle_my_list(&body.source, &body.kind, &body.id);
+        let in_my_list = s.toggle_my_list(profile, &body.source, &body.kind, &body.id);
         return Json(MyListResDto { in_my_list }).into_response();
     }
     let (Some(source), Some(kind)) = (
@@ -1467,7 +1604,7 @@ pub async fn mylist(
     let item_ref = dm::ItemRef::new(source, kind, body.id);
     let res = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.toggle_my_list(ProfileId::DEFAULT, &item_ref)
+        store.toggle_my_list(profile, &item_ref)
     };
     match res {
         Ok(in_my_list) => Json(MyListResDto { in_my_list }).into_response(),
@@ -1478,6 +1615,244 @@ pub async fn mylist(
     }
 }
 
+// ------------------------------------------------------------------ /api/profiles
+
+fn profile_err(e: ProfileError) -> Response {
+    match e {
+        ProfileError::NotFound => json_err(StatusCode::NOT_FOUND, "not_found"),
+        ProfileError::InvalidName => json_err(StatusCode::BAD_REQUEST, "invalid_name"),
+        ProfileError::InvalidPin => json_err(StatusCode::BAD_REQUEST, "invalid_pin"),
+        ProfileError::CannotDeleteDefault => {
+            json_err(StatusCode::CONFLICT, "cannot_delete_default")
+        }
+    }
+}
+
+fn store_profile_err(e: StoreError) -> Response {
+    match ProfileError::of(&e) {
+        Some(pe) => profile_err(pe),
+        None => {
+            eprintln!("ember-web: profiles: {e}");
+            json_err(StatusCode::INTERNAL_SERVER_ERROR, "store write failed")
+        }
+    }
+}
+
+/// Runs a profile operation against the sample profiles or the store, mapping errors to
+/// JSON responses.
+fn with_profiles<T>(
+    state: &AppState,
+    in_sample: impl FnOnce(&mut SampleState) -> Result<T, ProfileError>,
+    in_store: impl FnOnce(&mut Store) -> Result<T, StoreError>,
+) -> Result<T, Response> {
+    if state.sample {
+        let mut s = state.sample_state.lock().unwrap_or_else(|e| e.into_inner());
+        in_sample(&mut s).map_err(profile_err)
+    } else {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        in_store(&mut store).map_err(store_profile_err)
+    }
+}
+
+/// Path `{id}` of a profile route; anything but a number is an unknown profile.
+fn path_profile(id: &str) -> Result<ProfileId, Response> {
+    id.parse::<i64>()
+        .map(ProfileId)
+        .map_err(|_| profile_err(ProfileError::NotFound))
+}
+
+fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+    body.map(|Json(b)| b)
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("bad_request: {}", e.body_text())))
+}
+
+fn palette_index(color: i64) -> u8 {
+    color.rem_euclid(ember_data::store::PROFILE_COLORS.len() as i64) as u8
+}
+
+fn ok_or_response<T>(r: Result<T, Response>, f: impl FnOnce(T) -> Response) -> Response {
+    match r {
+        Ok(v) => f(v),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn profiles(State(state): State<Arc<AppState>>) -> Response {
+    let res = with_profiles(&state, |s| Ok(s.profiles()), |store| store.profiles());
+    ok_or_response(res, |list| {
+        Json(list.iter().map(ProfileDto::from).collect::<Vec<_>>()).into_response()
+    })
+}
+
+pub async fn create_profile(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<CreateProfileReq>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let res = with_profiles(
+        &state,
+        |s| {
+            let color = body
+                .color
+                .map(palette_index)
+                .unwrap_or_else(|| palette_index(s.profiles().len() as i64));
+            s.create_profile(&body.name, color)
+        },
+        |store| {
+            let color = match body.color {
+                Some(c) => palette_index(c),
+                None => palette_index(store.profiles()?.len() as i64),
+            };
+            store.create_profile(&body.name, color)
+        },
+    );
+    ok_or_response(res, |p| {
+        (StatusCode::CREATED, Json(ProfileDto::from(&p))).into_response()
+    })
+}
+
+pub async fn update_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateProfileReq>, JsonRejection>,
+) -> Response {
+    let id = match path_profile(&id) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let body = match json_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    // Validate everything before the first write, so a bad name changes nothing.
+    if body
+        .name
+        .as_deref()
+        .is_some_and(|n| ember_data::store::normalize_profile_name(n).is_none())
+    {
+        return profile_err(ProfileError::InvalidName);
+    }
+    let color = body.color.map(palette_index);
+    let res = with_profiles(
+        &state,
+        |s| {
+            s.profile(id).ok_or(ProfileError::NotFound)?;
+            if let Some(name) = &body.name {
+                s.rename_profile(id, name)?;
+            }
+            if let Some(c) = color {
+                s.set_profile_color(id, c)?;
+            }
+            if let Some(on) = body.autoplay {
+                s.set_profile_autoplay(id, on)?;
+            }
+            s.profile(id).ok_or(ProfileError::NotFound)
+        },
+        |store| {
+            if store.profile(id)?.is_none() {
+                return Err(not_found_store_err());
+            }
+            if let Some(name) = &body.name {
+                store.rename_profile(id, name)?;
+            }
+            if let Some(c) = color {
+                store.set_profile_color(id, c)?;
+            }
+            if let Some(on) = body.autoplay {
+                store.set_profile_autoplay(id, on)?;
+            }
+            store.profile(id)?.ok_or_else(not_found_store_err)
+        },
+    );
+    ok_or_response(res, |p| Json(ProfileDto::from(&p)).into_response())
+}
+
+/// A store error carrying [`ProfileError::NotFound`] (what the store itself returns).
+fn not_found_store_err() -> StoreError {
+    StoreError::ToSqlConversionFailure(Box::new(ProfileError::NotFound))
+}
+
+/// Outcome of a PIN check: `Ok(false)` is a wrong PIN.
+fn pin_result(res: Result<bool, Response>) -> Response {
+    match res {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_err(StatusCode::FORBIDDEN, "wrong_pin"),
+        Err(r) => r,
+    }
+}
+
+pub async fn set_profile_pin(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<SetPinReq>, JsonRejection>,
+) -> Response {
+    let id = match path_profile(&id) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let body = match json_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let new_pin = (!body.pin.is_empty()).then_some(body.pin.as_str());
+    let current = body.current.as_deref().unwrap_or("");
+    // Changing or removing a PIN requires the current one (no PIN: always passes).
+    let res = with_profiles(
+        &state,
+        |s| {
+            if !s.check_profile_pin(id, current)? {
+                return Ok(false);
+            }
+            s.set_profile_pin(id, new_pin)?;
+            Ok(true)
+        },
+        |store| {
+            if !store.check_profile_pin(id, current)? {
+                return Ok(false);
+            }
+            store.set_profile_pin(id, new_pin)?;
+            Ok(true)
+        },
+    );
+    pin_result(res)
+}
+
+pub async fn unlock_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<UnlockReq>, JsonRejection>,
+) -> Response {
+    let id = match path_profile(&id) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let body = match json_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let res = with_profiles(
+        &state,
+        |s| s.check_profile_pin(id, &body.pin),
+        |store| store.check_profile_pin(id, &body.pin),
+    );
+    pin_result(res)
+}
+
+pub async fn delete_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let id = match path_profile(&id) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let res = with_profiles(&state, |s| s.delete_profile(id), |store| store.delete_profile(id));
+    ok_or_response(res, |()| StatusCode::NO_CONTENT.into_response())
+}
+
 pub async fn system_info(State(state): State<Arc<AppState>>) -> Response {
     let last_sync = if state.sample {
         None
@@ -1486,4 +1861,34 @@ pub async fn system_info(State(state): State<Arc<AppState>>) -> Response {
         store.last_sync().ok().flatten()
     };
     Json(system::info(last_sync)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn param(uri: &str) -> Result<Option<ProfileId>, ()> {
+        profile_param(&uri.parse().unwrap())
+    }
+
+    #[test]
+    fn profile_param_parses_only_the_profile_key() {
+        assert_eq!(param("/api/home"), Ok(None));
+        assert_eq!(param("/api/jellyfin?kind=show&sort=title"), Ok(None));
+        assert_eq!(param("/api/home?profile=2"), Ok(Some(ProfileId(2))));
+        assert_eq!(
+            param("/api/jellyfin?kind=movie&profile=3&limit=5"),
+            Ok(Some(ProfileId(3)))
+        );
+        assert_eq!(param("/api/home?profile="), Err(()));
+        assert_eq!(param("/api/home?profile=abc"), Err(()));
+        assert_eq!(param("/api/home?profile=1&profile=2"), Err(()));
+    }
+
+    #[test]
+    fn only_the_owner_profile_syncs_jellyfin_played() {
+        assert!(sync_played_remotely(ProfileId::DEFAULT, dm::Source::Jellyfin));
+        assert!(!sync_played_remotely(ProfileId(2), dm::Source::Jellyfin));
+        assert!(!sync_played_remotely(ProfileId::DEFAULT, dm::Source::Trex));
+    }
 }

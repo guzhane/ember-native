@@ -34,7 +34,7 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
     );
     h.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
     );
     h.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -92,6 +92,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/watched", post(api::watched))
         .route("/api/mylist", post(api::mylist))
         .route("/api/system", get(api::system_info))
+        .route(
+            "/api/profiles",
+            get(api::profiles).post(api::create_profile),
+        )
+        .route(
+            "/api/profiles/{id}",
+            post(api::update_profile).delete(api::delete_profile),
+        )
+        .route("/api/profiles/{id}/pin", post(api::set_profile_pin))
+        .route("/api/profiles/{id}/unlock", post(api::unlock_profile))
         // Streaming media proxy
         .route("/stream/jf/{id}", get(stream::jf_direct))
         .route("/stream/jf/{id}/hls", get(stream::jf_hls))
