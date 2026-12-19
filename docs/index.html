@@ -95,8 +95,9 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 16px 32px;
+      padding: 12px 32px;
       border-bottom: 1px solid var(--line);
+      flex-shrink: 0;
     }
 
     .brand {
@@ -136,6 +137,7 @@
     /* Main full-width split hero */
     main {
       flex: 1;
+      min-height: 0;
       display: flex;
       flex-direction: column;
     }
@@ -146,23 +148,25 @@
       grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
       border-bottom: 1px solid var(--line);
       flex: 1;
+      min-height: 0;
     }
 
     .hero-left {
-      padding: 56px 40px 48px 32px;
+      padding: 36px 40px 32px 32px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 36px;
+      gap: 24px;
       border-right: 1px solid var(--line);
+      min-height: 0;
     }
 
     .ember-mark {
-      width: 52px;
-      height: 52px;
+      width: 48px;
+      height: 48px;
       border-radius: 10px;
       display: block;
-      margin-bottom: 28px;
+      margin-bottom: 20px;
     }
 
     .hero-title {
@@ -259,11 +263,12 @@
     .hero-right {
       background-color: var(--stage-bg);
       color: var(--stage-ink);
-      padding: 36px 36px 32px;
+      padding: 24px 32px;
       display: flex;
       flex-direction: column;
       justify-content: center;
-      gap: 20px;
+      gap: 14px;
+      min-height: 0;
     }
 
     .stage-head {
@@ -272,7 +277,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding-bottom: 14px;
+      padding-bottom: 10px;
       border-bottom: 1px solid var(--stage-line);
       font-size: 12px;
       color: var(--stage-muted);
@@ -318,7 +323,9 @@
 
     .screen-frame {
       width: 100%;
+      max-height: clamp(200px, 40dvh, 420px);
       aspect-ratio: 16 / 9;
+      margin: 0 auto;
       border-radius: 6px;
       overflow: hidden;
       border: 1px solid var(--stage-line);
@@ -337,11 +344,11 @@
       width: 100%;
       border-collapse: collapse;
       font-size: 12px;
-      line-height: 24px;
+      line-height: 22px;
     }
 
     .bench-table td {
-      padding: 3px 0;
+      padding: 2px 0;
       border-top: 1px solid var(--stage-line);
     }
 
@@ -367,10 +374,11 @@
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
       border-bottom: 1px solid var(--line);
+      flex-shrink: 0;
     }
 
     .strip-col {
-      padding: 28px 32px;
+      padding: 20px 32px;
       border-right: 1px solid var(--line);
     }
 
@@ -429,10 +437,24 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 16px 32px;
+      padding: 12px 32px;
       font-size: 13px;
       line-height: 20px;
       color: var(--ink-3);
+      flex-shrink: 0;
+    }
+
+    @media (min-width: 961px) and (min-height: 680px) {
+      body {
+        height: 100dvh;
+        overflow: hidden;
+      }
+
+      .screen-frame {
+        height: clamp(200px, 40dvh, 420px);
+        width: auto;
+        max-width: 100%;
+      }
     }
 
     .footer-links {
