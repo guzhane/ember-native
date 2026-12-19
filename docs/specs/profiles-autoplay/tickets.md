@@ -9,4 +9,4 @@ Spec: `docs/specs/profiles-autoplay/spec.md`. Models: Haiku (mechanical) / Opus 
 | P3 | 2 | Opus | ember-ui: picker, PIN pad, Up-next card + state machine, settings Profile submenu, new Routes/Commands | `crates/ember-ui/**` | todo |
 | P4 | 3 | Opus | Web client: profiles/pinpad layers, header, settings, Up-next card | `webos/app.js`, `webos/app.css`, `webos/index.html` | todo |
 | P5 | 3 | Opus | ember-app: active profile, startup gate, command handling, Up-next timing + PlayNext | `crates/ember-app/**` | todo |
-| P6 | 3 | Haiku | Docs: SPEC.md non-goal → feature, docs/webos.md API section, README features | `SPEC.md`, `docs/webos.md`, `README.md` | todo |
+| P6 | 3 | Haiku | Docs: SPEC.md non-goal → feature, docs/webos.md API section, README features | `SPEC.md`, `docs/webos.md`, `README.md` | done |

@@ -23,7 +23,7 @@ Replace Kodi 21.3 + `skin.ember` + `plugin.video.trekvod` + static XML nightly w
 
 ### Non-Goals
 - No third-party plugin/add-on ecosystem, no skinning engine, no XML UI runtime.
-- No multi-user profiles, no public multi-provider onboarding wizard (personal appliance configured via a single `config.toml` + env secrets).
+- No user accounts or per-profile logins (household profiles only, see §5.9), no public multi-provider onboarding wizard (personal appliance configured via a single `config.toml` + env secrets).
 - No mouse/touch UX: 100% remote-driven (10-foot UI).
 
 ---
@@ -216,6 +216,12 @@ Minimal modal menu (no stock blue dialogs):
 - At start, if CEC reports the projector is already off (e.g. the box rebooted at night), Ember starts asleep without sending anything.
 - Desktop backend: no CEC; the transitions are logged and nothing is drawn while "asleep". `--idle-standby-secs N` shortens the timeout for testing.
 
+### 5.9 Profiles & Autoplay Next Episode
+- **Profiles** are household profiles, not accounts. Profile 1 `Home` always exists and cannot be deleted. Other profiles have a name, one of eight avatar colours and an optional 4-digit PIN. The PIN is a convenience lock for the picker, not security: there are no passwords, sessions or tokens.
+- A picker appears at startup when there is more than one profile, or when the only profile has a PIN. Otherwise the only profile is selected automatically. Settings → Profile switches profile, renames, changes the colour, toggles autoplay, sets, changes or removes the PIN, and adds or deletes profiles.
+- **Watch state is per profile and stored locally** in `ember.db` for both Jellyfin and Trex: watch history, resume positions, watched flags and My List. Jellyfin's own played and resume state is no longer read for the UI. Trakt and Jellyfin stay single shared accounts; no per-profile Jellyfin users or Trakt accounts. The Jellyfin played state is only written to the server for profile 1.
+- **Autoplay next episode** (per profile, default on): for episodes with a next episode, an Up-next card appears 30 s before the end. Its 10 s countdown then starts the next episode unless the viewer picks **Cancel** (Back also cancels). **Play now** starts it at once. The current episode is marked watched when autoplay moves on. Movies, live TV and the last episode of a show never autoplay.
+
 ---
 
 ## 6. Data Storage, Background Sync & Secrets
@@ -228,8 +234,9 @@ Single WAL-mode SQLite database replacing `Ember_Data.xml`, `trex.db`, `history.
 - `live_channels` / `live_groups` / `live_favourites`
 - `mdblist_cache` (ratings, 7-day TTL)
 - `trakt_cache` (weekly trending and history for Spotlight and the Trending rows)
-- `watch_history` (Trex playback progress & resume positions)
-- `my_list` (user watchlist items across Jellyfin & Trex)
+- `profiles` (household profiles, optional PIN hash, autoplay toggle)
+- `watch_history` (playback progress, resume positions and watched flags per profile, Jellyfin & Trex)
+- `my_list` (user watchlist items per profile, Jellyfin & Trex)
 
 ### Background Sync
 - Runs automatically on a timer (e.g., 05:00 daily, plus lightweight incremental Jellyfin/Continue-Watching refresh on startup and after playback stops).

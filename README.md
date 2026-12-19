@@ -31,6 +31,7 @@ Single-board computers like the Allwinner H6 have modest CPUs and Mali-T720 GPUs
 - **Offline-first SQLite store** (`ember-data`) with background sync for Jellyfin, Xtream Codes VOD & Live TV (with EPG), Trakt, MDBList ratings, and one-click Bazarr + OpenSubtitles subtitle search.
 - **Native appliance ergonomics:** evdev IR/RF remotes + HDMI-CEC wake/standby (`ember-input`), ALSA Felt tap UI sounds with HDMI soundbar keepalive (`ember-sfx`), instant boot splash (`ember-splash`), and a systemd watchdog/monitor.
 - **LAN API + LG webOS TV app** (`ember-web`, `webos/`): serves the same Ember experience from the Pi over LAN to a zero-dependency vanilla JS/CSS webOS TV app with custom subtitle overlays.
+- **Household profiles and autoplay:** per-profile watch history and My List with an optional PIN lock, plus an Up-next card that counts down and plays the next episode.
 
 ---
 
