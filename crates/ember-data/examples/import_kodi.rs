@@ -10,6 +10,7 @@
 //! already in My List are left alone either way). Run it after a Jellyfin library sync.
 
 use ember_data::config::Config;
+use ember_data::model::ProfileId;
 use ember_data::store::{now, Store};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
@@ -37,10 +38,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (movies, shows) = (
         store
-            .jellyfin_wall(ember_data::model::Kind::Movie, Default::default())?
+            .jellyfin_wall(
+                ProfileId::DEFAULT,
+                ember_data::model::Kind::Movie,
+                Default::default(),
+            )?
             .len(),
         store
-            .jellyfin_wall(ember_data::model::Kind::Show, Default::default())?
+            .jellyfin_wall(
+                ProfileId::DEFAULT,
+                ember_data::model::Kind::Show,
+                Default::default(),
+            )?
             .len(),
     );
     println!(
@@ -76,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for f in &files {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(f)?)?;
         let n = v.as_object().map_or(0, |o| o.len());
-        let r = ember_data::import::import_my_list(&mut store, &v, &lib_imdb)?;
+        let r = ember_data::import::import_my_list(&mut store, ProfileId::DEFAULT, &v, &lib_imdb)?;
         println!("{f}: {n} entries");
         for (item, title) in &r.added {
             println!("  added: {title} [{item}]");

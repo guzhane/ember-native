@@ -30,7 +30,7 @@ fn trex_new_whole_rows_one_copy_no_cam_not_trending() {
     );
     let mut dkeys = HashSet::new();
     for it in &again {
-        let d = s.details(it).unwrap().unwrap();
+        let d = s.details(ProfileId::DEFAULT, it).unwrap().unwrap();
         assert!(
             dkeys.insert((d.title.clone(), d.year)),
             "one copy per title"

@@ -12,7 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ember_data::clients::xtream::StreamKind;
-use ember_data::model::{ItemRef, Kind};
+use ember_data::model::{ItemRef, Kind, ProfileId};
 use serde::Deserialize;
 
 use crate::state::AppState;
@@ -419,7 +419,7 @@ pub async fn trex_stream(
     let target = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.play_target(&ItemRef::trex(kind, &id))
+        store.play_target(ProfileId::DEFAULT, &ItemRef::trex(kind, &id))
     };
     let target = match target {
         Ok(Some(t)) => t,

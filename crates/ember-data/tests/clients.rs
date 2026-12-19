@@ -2,9 +2,7 @@
 //! credentials exist to record live responses) served by a local wiremock server.
 
 use ember_data::catalogue::{live_from, sanity_check, CatalogueBuilder};
-use ember_data::clients::bazarr::{
-    find_subtitles_via_bazarr_with_delays, Bazarr, BazarrTarget,
-};
+use ember_data::clients::bazarr::{find_subtitles_via_bazarr_with_delays, Bazarr, BazarrTarget};
 use ember_data::clients::jellyfin::{Jellyfin, PlaybackReport, Routes};
 use ember_data::clients::mdblist::{LookupIds, Mdblist};
 use ember_data::clients::opensubtitles::{OpenSubtitles, RemoteSubtitle};
@@ -118,7 +116,7 @@ async fn xtream_catalogue_end_to_end() {
     store.replace_trex_catalogue(&cat).unwrap();
     let mut q = TrexQuery::new(Kind::Movie);
     q.text = "matrix".into();
-    let p = store.trex_search(&q).unwrap();
+    let p = store.trex_search(ProfileId::DEFAULT, &q).unwrap();
     assert_eq!(p.total, 1, "4K copy deduped");
     assert_eq!(p.items[0].item.id, "101");
     assert_eq!(
@@ -160,7 +158,7 @@ async fn xtream_details_are_cached_for_seven_days() {
     x.series_info_cached(&mut store, "301").await.unwrap();
     // The episodes landed in the store.
     let eps = store
-        .episodes(&ItemRef::trex(Kind::Show, "301"), 1)
+        .episodes(ProfileId::DEFAULT, &ItemRef::trex(Kind::Show, "301"), 1)
         .unwrap();
     assert_eq!(eps.len(), 2);
     assert_eq!(
@@ -320,13 +318,27 @@ async fn jellyfin_library_rows() {
     store
         .replace_jellyfin_library(&[movies, shows].concat(), &eps)
         .unwrap();
-    let d = store
-        .details(&ItemRef::jf(Kind::Show, "js1"))
-        .unwrap()
+    let show = ItemRef::jf(Kind::Show, "js1");
+    let d = store.details(ProfileId::DEFAULT, &show).unwrap().unwrap();
+    // The server's played/resume state is not read: watch state is Ember's own, per profile.
+    assert_eq!(d.play_label, "Play S1 · E1");
+    store
+        .mark_watched(ProfileId::DEFAULT, &ItemRef::jf(Kind::Episode, "je1"), true)
         .unwrap();
+    store
+        .record_progress(
+            ProfileId::DEFAULT,
+            &ItemRef::jf(Kind::Episode, "je2"),
+            600,
+            3000,
+        )
+        .unwrap();
+    let d = store.details(ProfileId::DEFAULT, &show).unwrap().unwrap();
     assert_eq!(d.play_label, "Resume S1 · E2");
     assert_eq!(d.cast[0].role, "Created by");
-    let wall = store.jellyfin_wall(Kind::Movie, WallSort::Title).unwrap();
+    let wall = store
+        .jellyfin_wall(ProfileId::DEFAULT, Kind::Movie, WallSort::Title)
+        .unwrap();
     assert_eq!(
         wall.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
         vec!["Arrival", "Heat"]
@@ -884,7 +896,7 @@ async fn mdblist_lookup_caches_hits_and_misses() {
     };
     store.replace_jellyfin_library(&[row], &[]).unwrap();
     let d = store
-        .details(&ItemRef::jf(Kind::Movie, "jm1"))
+        .details(ProfileId::DEFAULT, &ItemRef::jf(Kind::Movie, "jm1"))
         .unwrap()
         .unwrap();
     assert_eq!(d.ratings.imdb, "7.9");
@@ -1015,18 +1027,21 @@ async fn trakt_people_and_logo_fill_the_info_page() {
     let mut store = Store::open_in_memory().unwrap();
     let item = jf_movie(&mut store, "jm9", Some("tt2382320"), Some("370172"));
 
-    let d = store.details(&item).unwrap().unwrap();
+    let d = store.details(ProfileId::DEFAULT, &item).unwrap().unwrap();
     assert!(d.stale, "no photos, no logo: ask Trakt");
     assert_eq!(store.trakt_wants(&item).unwrap(), (true, true));
 
     people::ensure(&store, Some(&tr), &item, true, true).await;
-    let d = store.details(&item).unwrap().unwrap();
+    let d = store.details(ProfileId::DEFAULT, &item).unwrap().unwrap();
     assert!(!trakt_due(&store, &item), "both cached");
     assert_eq!(d.logo, "https://media.trakt.tv/movies/1/medium/logo.webp");
     let cast: Vec<_> = d.cast.iter().filter(|p| !p.image.is_empty()).collect();
     assert_eq!(cast.len(), people::CAST_MAX);
     assert_eq!(cast[0].name, "Daniel Craig");
-    assert!(d.cast.iter().any(|p| p.role == "Director" && p.name == "Cary Joji Fukunaga"));
+    assert!(d
+        .cast
+        .iter()
+        .any(|p| p.role == "Director" && p.name == "Cary Joji Fukunaga"));
 
     // Cached for the TTL: a second open makes no request (`expect(1)` above).
     people::ensure(&store, Some(&tr), &item, true, true).await;
@@ -1089,7 +1104,7 @@ async fn trakt_people_misses_are_cached_errors_retry_soon() {
     let item = jf_movie(&mut store, "jm7", Some("tt0000001"), None);
     people::ensure(&store, Some(&tr), &item, true, false).await;
     people::ensure(&store, Some(&tr), &item, true, false).await; // 404 cached: no request
-    let d = store.details(&item).unwrap().unwrap();
+    let d = store.details(ProfileId::DEFAULT, &item).unwrap().unwrap();
     assert_eq!(d.cast[0].name, "Daniel Craig", "own cast kept on a miss");
     assert!(!people::due(&store, &people::people_key(&item)));
 
@@ -1464,7 +1479,10 @@ async fn bazarr_find_subtitles_end_to_end_with_jellyfin() {
     let jf = jellyfin(&jf_server);
     assert_eq!(
         jf.subtitle_url("jm1", 4, "srt"),
-        format!("{}/Videos/jm1/jm1/Subtitles/4/0/Stream.srt", jf_server.uri())
+        format!(
+            "{}/Videos/jm1/jm1/Subtitles/4/0/Stream.srt",
+            jf_server.uri()
+        )
     );
 
     let outcome = find_subtitles_via_bazarr_with_delays(
@@ -1568,7 +1586,9 @@ fn store_bazarr_target_lookup() {
         .unwrap();
 
     assert_eq!(
-        store.bazarr_target(&ItemRef::jf(Kind::Movie, "m1")).unwrap(),
+        store
+            .bazarr_target(&ItemRef::jf(Kind::Movie, "m1"))
+            .unwrap(),
         Some(BazarrTarget::Movie {
             tmdb: Some("329865".into()),
             imdb: Some("tt2543164".into()),

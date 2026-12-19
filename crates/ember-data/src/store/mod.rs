@@ -7,6 +7,7 @@
 
 mod epg;
 mod maint;
+mod profiles;
 mod read;
 pub(crate) mod schema;
 mod search;
@@ -18,11 +19,47 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use maint::{Purged, PURGE_AFTER};
+pub use profiles::{
+    normalize_profile_name, valid_pin, ProfileError, PROFILE_COLORS, PROFILE_NAME_MAX,
+};
 pub use rusqlite::Error as StoreError;
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Details and ratings older than this are refetched (provider info, MDBList).
 pub const DETAILS_TTL: i64 = 7 * 86400;
+
+/// The database was written by a newer ember (its `user_version` is past this build's
+/// migrations). Returned by [`Store::open`] inside [`StoreError::ToSqlConversionFailure`];
+/// see [`SchemaTooNew::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaTooNew {
+    /// The database's schema version.
+    pub db: i64,
+    /// The newest version this build knows.
+    pub known: i64,
+}
+
+impl SchemaTooNew {
+    /// The `SchemaTooNew` inside a store error, if that is what it is.
+    pub fn of(e: &StoreError) -> Option<&SchemaTooNew> {
+        match e {
+            StoreError::ToSqlConversionFailure(b) => b.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SchemaTooNew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ember.db schema version {} is newer than this build supports ({}); update ember",
+            self.db, self.known
+        )
+    }
+}
+
+impl std::error::Error for SchemaTooNew {}
 
 /// Handle on `ember.db`. Not `Sync`: open one per thread.
 pub struct Store {
@@ -117,6 +154,14 @@ impl Store {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let known = schema::migrations().len() as i64;
+        if version > known {
+            // Another (newer) ember binary shares this database: don't guess at its schema.
+            return Err(StoreError::ToSqlConversionFailure(Box::new(SchemaTooNew {
+                db: version,
+                known,
+            })));
+        }
         for (i, sql) in schema::migrations()
             .iter()
             .enumerate()
@@ -218,5 +263,341 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    /// A database at schema v4 (before profiles), as an older build left it.
+    fn v4_db(path: &Path, seed: &str) {
+        let conn = Connection::open(path).unwrap();
+        for (i, sql) in schema::migrations()[..4].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
+                .unwrap();
+        }
+        conn.execute_batch(seed).unwrap();
+    }
+
+    fn count(s: &Store, sql: &str) -> i64 {
+        s.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn v4_to_v5_moves_user_state_to_profile_1() {
+        use crate::model::{ItemRef, Kind, ProfileId};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ember.db");
+        v4_db(
+            &p,
+            "INSERT INTO watch_history(kind, id, series_id, season, episode, pos, total, finished, updated) VALUES
+               ('movie', '3', '', 0, 0, 600, 6000, 0, 100),
+               ('episode', '101', '10', 1, 1, 2900, 3000, 1, 200);
+             INSERT INTO jellyfin_items(id, kind, title, sort_name, mkey, runtime_secs, played, position_secs, last_played) VALUES
+               ('jm1', 'movie', 'Watched', 'Watched', 'watched', 6000, 1, 0, 300),
+               ('jm2', 'movie', 'Halfway', 'Halfway', 'halfway', 6000, 0, 1200, 400),
+               ('jm3', 'movie', 'Barely', 'Barely', 'barely', 6000, 0, 20, 450),
+               ('jm4', 'movie', 'Fresh', 'Fresh', 'fresh', 6000, 0, 0, 0),
+               ('js1', 'show', 'Show', 'Show', 'show', 0, 1, 900, 999);
+             INSERT INTO jellyfin_episodes(id, series_id, series_name, season, episode, runtime_secs, played, position_secs, last_played) VALUES
+               ('je1', 'js1', 'Show', 1, 1, 3000, 1, 0, 500),
+               ('je2', 'js1', 'Show', 1, 2, 3000, 0, 600, 600),
+               ('je3', 'js1', 'Show', 1, 3, 3000, 0, 0, 0),
+               ('je0', 'js1', 'Show', 0, 1, 3000, 1, 0, 50);
+             INSERT INTO jellyfin_continue(item_id, kind, last_played) VALUES('jm4', 'movie', 1);
+             INSERT INTO my_list(source, kind, id, title, poster, year, added) VALUES
+               ('jf', 'movie', 'jm1', 'Watched', '', 2020, 10),
+               ('trex', 'show', '10', 'Dark', 'p.jpg', NULL, 20);",
+        );
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 5);
+        let profiles = s.profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(
+            (
+                profiles[0].id,
+                profiles[0].name.as_str(),
+                profiles[0].has_pin
+            ),
+            (ProfileId::DEFAULT, "Home", false)
+        );
+        type Row = (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            i32,
+            i32,
+            i64,
+            i64,
+            bool,
+            i64,
+        );
+        let rows: Vec<Row> = s
+            .conn
+            .prepare(
+                "SELECT profile, source, kind, id, series_id, season, episode, pos, total, finished, updated
+                 FROM watch_history ORDER BY source, kind, id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let row = |src: &str,
+                   kind: &str,
+                   id: &str,
+                   sid: &str,
+                   se: (i32, i32),
+                   pt: (i64, i64),
+                   f: bool,
+                   u: i64|
+         -> Row {
+            (
+                1,
+                src.into(),
+                kind.into(),
+                id.into(),
+                sid.into(),
+                se.0,
+                se.1,
+                pt.0,
+                pt.1,
+                f,
+                u,
+            )
+        };
+        assert_eq!(
+            rows,
+            vec![
+                row("jf", "episode", "je0", "js1", (0, 1), (0, 3000), true, 50),
+                row("jf", "episode", "je1", "js1", (1, 1), (0, 3000), true, 500),
+                row(
+                    "jf",
+                    "episode",
+                    "je2",
+                    "js1",
+                    (1, 2),
+                    (600, 3000),
+                    false,
+                    600
+                ),
+                row("jf", "movie", "jm1", "", (0, 0), (0, 6000), true, 300),
+                row("jf", "movie", "jm2", "", (0, 0), (1200, 6000), false, 400),
+                row(
+                    "trex",
+                    "episode",
+                    "101",
+                    "10",
+                    (1, 1),
+                    (2900, 3000),
+                    true,
+                    200
+                ),
+                row("trex", "movie", "3", "", (0, 0), (600, 6000), false, 100),
+            ]
+        );
+        assert_eq!(
+            count(&s, "SELECT COUNT(*) FROM my_list WHERE profile = 1"),
+            2
+        );
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM my_list"), 2);
+        let ml = s.my_list(ProfileId::DEFAULT).unwrap();
+        assert_eq!(
+            ml.iter().map(|c| c.item.clone()).collect::<Vec<_>>(),
+            vec![
+                ItemRef::trex(Kind::Show, "10"),
+                ItemRef::jf(Kind::Movie, "jm1")
+            ]
+        );
+        // The UI reads the seeded state.
+        let d = s
+            .details(ProfileId::DEFAULT, &ItemRef::jf(Kind::Show, "js1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.play_label, "Resume S1 · E2");
+        assert!(
+            s.details(ProfileId::DEFAULT, &ItemRef::jf(Kind::Movie, "jm1"))
+                .unwrap()
+                .unwrap()
+                .watched
+        );
+        let cw: Vec<ItemRef> = s
+            .continue_watching(ProfileId::DEFAULT)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.item)
+            .collect();
+        assert_eq!(
+            cw,
+            vec![
+                ItemRef::jf(Kind::Episode, "je2"),
+                ItemRef::jf(Kind::Movie, "jm2")
+            ],
+            "jellyfin_continue is not read; Trex items are gone from the (empty) catalogue"
+        );
+        for idx in [
+            "wh_profile_updated",
+            "wh_profile_series",
+            "ml_profile_added",
+        ] {
+            assert_eq!(
+                count(
+                    &s,
+                    &format!(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='{idx}'"
+                    )
+                ),
+                1,
+                "{idx}"
+            );
+        }
+        drop(s);
+        // Reopening runs nothing again.
+        let s = Store::open(&p).unwrap();
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM watch_history"), 7);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM profiles"), 1);
+    }
+
+    #[test]
+    fn refuses_a_database_from_a_newer_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ember.db");
+        drop(Store::open(&p).unwrap());
+        let too_new = schema::migrations().len() as i64 + 1;
+        Connection::open(&p)
+            .unwrap()
+            .execute_batch(&format!("PRAGMA user_version = {too_new}"))
+            .unwrap();
+        let e = Store::open(&p).err().expect("refused");
+        assert_eq!(
+            SchemaTooNew::of(&e),
+            Some(&SchemaTooNew {
+                db: too_new,
+                known: too_new - 1
+            })
+        );
+        assert!(e.to_string().contains("newer than this build"), "{e}");
+        // Nothing was touched.
+        let v: i64 = Connection::open(&p)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, too_new);
+    }
+
+    /// Migrates a copy of a real database: `EMBER_DB_COPY=/tmp/x/ember.db cargo test -p
+    /// ember-data real_db_copy -- --ignored --nocapture`. Never point it at the live file.
+    #[test]
+    #[ignore]
+    fn real_db_copy_migrates() {
+        let Ok(path) = std::env::var("EMBER_DB_COPY") else {
+            return;
+        };
+        let p = Path::new(&path);
+        let tables = ["watch_history", "my_list", "profiles"];
+        let raw = Connection::open(p).unwrap();
+        let has = |c: &Connection, t: &str| -> bool {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                [t],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0
+        };
+        let n = |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let v: i64 = n(&raw, "PRAGMA user_version");
+        println!("before: user_version {v}");
+        for t in tables {
+            if has(&raw, t) {
+                println!(
+                    "before: {t} {}",
+                    n(&raw, &format!("SELECT COUNT(*) FROM {t}"))
+                );
+            } else {
+                println!("before: {t} (no table)");
+            }
+        }
+        let sources: Vec<String> = raw
+            .prepare("SELECT DISTINCT source FROM my_list")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        println!("before: my_list sources {sources:?}");
+        let jf_movies = n(
+            &raw,
+            "SELECT COUNT(*) FROM jellyfin_items WHERE kind='movie' AND (played != 0 OR position_secs >= 30)",
+        );
+        let jf_eps = n(
+            &raw,
+            "SELECT COUNT(*) FROM jellyfin_episodes WHERE played != 0 OR position_secs > 0",
+        );
+        let before_wh = if v < 5 {
+            n(&raw, "SELECT COUNT(*) FROM watch_history")
+        } else {
+            -1
+        };
+        let before_ml = n(&raw, "SELECT COUNT(*) FROM my_list");
+        println!("before: jellyfin movies to seed {jf_movies}, episodes to seed {jf_eps}");
+        drop(raw);
+        let s = Store::open(p).unwrap();
+        println!("after: user_version {}", s.schema_version().unwrap());
+        for t in tables {
+            println!(
+                "after: {t} {}",
+                count(&s, &format!("SELECT COUNT(*) FROM {t}"))
+            );
+        }
+        for (src, k) in [
+            ("trex", "movie"),
+            ("trex", "episode"),
+            ("jf", "movie"),
+            ("jf", "episode"),
+        ] {
+            println!(
+                "after: watch_history {src}/{k} {}",
+                count(
+                    &s,
+                    &format!(
+                        "SELECT COUNT(*) FROM watch_history WHERE source='{src}' AND kind='{k}'"
+                    )
+                )
+            );
+        }
+        if v < 5 {
+            assert_eq!(
+                count(&s, "SELECT COUNT(*) FROM watch_history"),
+                before_wh + jf_movies + jf_eps
+            );
+            assert_eq!(
+                count(&s, "SELECT COUNT(*) FROM my_list WHERE profile=1"),
+                before_ml
+            );
+            assert_eq!(
+                count(&s, "SELECT COUNT(*) FROM watch_history WHERE profile != 1"),
+                0
+            );
+        }
+        let p1 = crate::model::ProfileId::DEFAULT;
+        println!(
+            "after: continue {} / my list {} cards for profile 1",
+            s.continue_watching(p1).unwrap().len(),
+            s.my_list(p1).unwrap().len()
+        );
     }
 }

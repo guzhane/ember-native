@@ -7,7 +7,7 @@ use crate::clients::jellyfin::Jellyfin;
 use crate::clients::mdblist::{LookupIds, Mdblist};
 use crate::clients::trakt::{Trakt, TraktTitle};
 use crate::clients::xtream::Xtream;
-use crate::model::{ItemRef, Kind, Source};
+use crate::model::{ItemRef, Kind, ProfileId, Source};
 use crate::store::{Result, Store};
 use crate::text::match_key;
 use rusqlite::{params, OptionalExtension};
@@ -233,7 +233,7 @@ pub async fn ensure_details(store: &mut Store, clients: &Clients, item: &ItemRef
 
 fn has_poster(store: &Store, item: &ItemRef) -> bool {
     store
-        .card(item)
+        .card(ProfileId::DEFAULT, item) // only the image is used
         .ok()
         .flatten()
         .is_some_and(|c| !c.image.is_empty())
@@ -316,7 +316,7 @@ pub async fn spotlight(
         }
         ensure_details(store, clients, next).await;
         let ok = store
-            .details(next)
+            .details(ProfileId::DEFAULT, next) // backdrop and play target: not per profile
             .ok()
             .flatten()
             .is_some_and(|d| !d.backdrop.is_empty() && d.play.is_some());

@@ -32,11 +32,12 @@
 //! store.prepare_search()?;                               // again on Change::Trex
 //! let sync = SyncHandle::start(cfg.clone(), |c: Change| { /* proxy.send_event(c) */ })?;
 //!
-//! let home = store.home()?;                               // Spotlight + rows, all local
+//! let me = ProfileId::DEFAULT;                            // user state is per profile
+//! let home = store.home(me)?;                             // Spotlight + rows, all local
 //! let mut q = TrexQuery::new(Kind::Movie);
 //! q.text = "matrix".into();
-//! let page = store.trex_search(&q)?;                      // in-memory index, paged, exact total
-//! let info = store.details(&page.items[0].item)?.unwrap();
+//! let page = store.trex_search(me, &q)?;                  // in-memory index, paged, exact total
+//! let info = store.details(me, &page.items[0].item)?.unwrap();
 //! if info.stale { sync.fetch_details(info.item.clone()); } // redraw on Change::Details
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -57,8 +58,11 @@
 //!   `prepare_search`, `trex_search`, `live_favourites`, `live_groups`, `live_channels`,
 //!   `epg_now_next` (now/next for a channel list), `epg_schedule`, `prepare_epg`, `epg_synced`,
 //!   `details`, `seasons`,
-//!   `episodes`, `play_target`, `in_my_list`, `last_sync`. Writes for the UI:
-//!   `record_progress` (Trex), `mark_watched`, `toggle_my_list`. Bulk writes for sync live in
+//!   `episodes`, `play_target`, `in_my_list`, `next_episode`, `last_sync`. Writes for the UI:
+//!   `record_progress`, `mark_watched`, `mark_finished`, `toggle_my_list`. Every read or write
+//!   of watch state / My List takes a [`model::ProfileId`]; profiles themselves: `profiles`,
+//!   `create_profile`, `rename_profile`, `set_profile_color`, `set_profile_autoplay`,
+//!   `set_profile_pin`, `check_profile_pin`, `delete_profile`. Bulk writes for sync live in
 //!   [`store::write`].
 //! - [`clients`]: [`clients::xtream::Xtream`] (categories, VOD/series/live listings,
 //!   `get_vod_info`/`get_series_info` with a 7-day cache, credentialed `stream_url`),
@@ -83,8 +87,9 @@
 //! # Rules carried over from the Kodi implementation
 //!
 //! Title normalisation/matching, category prefix and CAM/4K ranking, catalogue sanity check,
-//! one copy per title in unfiltered searches, Trex history (≥ 30 s to record, ≥ 92 % finished,
-//! latest episode per show, Mark watched/unwatched semantics), Jellyfin next-episode choice,
+//! one copy per title in unfiltered searches, watch history (≥ 30 s to record, ≥ 92 % finished,
+//! Trex: latest episode per show; Jellyfin: one record per episode; Mark watched/unwatched
+//! semantics), Jellyfin next-episode choice,
 //! Spotlight (Trakt weekly matched Jellyfin-first, alternating with fresh Jellyfin additions,
 //! daily rotation), Trex Trending / New rows (Trakt weekly matched to Trex, New skips what is
 //! trending), Home row order (My List, Continue watching, Trending movies/shows, New

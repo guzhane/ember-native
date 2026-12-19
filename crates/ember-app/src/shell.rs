@@ -21,6 +21,7 @@ use ember_data::clients::mdblist::Mdblist;
 use ember_data::clients::opensubtitles::OpenSubtitles;
 use ember_data::clients::xtream::{StreamKind, Xtream};
 use ember_data::config::Config;
+use ember_data::model::ProfileId;
 use ember_data::store::Store;
 use ember_data::sync::{Change, PlaybackEvent, SyncHandle};
 use ember_player::{EndReason, Event, LoadRequest, Profile};
@@ -1091,9 +1092,9 @@ impl Shell {
             Command::SetMyList { item, on } => {
                 self.home_stale = true;
                 if let (Some(d), Some(r)) = (self.data.as_mut(), map::data_ref(&item)) {
-                    match d.store.toggle_my_list(&r) {
+                    match d.store.toggle_my_list(ProfileId::DEFAULT, &r) {
                         Ok(state) if state != on => {
-                            let _ = d.store.toggle_my_list(&r);
+                            let _ = d.store.toggle_my_list(ProfileId::DEFAULT, &r);
                         }
                         Ok(_) => {}
                         Err(e) => eprintln!("ember: my list: {}", scrub(&e)),
@@ -1369,7 +1370,7 @@ impl Shell {
         self.home_stale = true;
         let Some(d) = self.data.as_mut() else { return };
         let Some(r) = map::data_ref(item) else { return };
-        if let Err(e) = d.store.mark_watched(&r, watched) {
+        if let Err(e) = d.store.mark_watched(ProfileId::DEFAULT, &r, watched) {
             eprintln!("ember: mark watched: {}", scrub(&e));
         }
         if item.source == Source::Jellyfin {
@@ -1432,7 +1433,7 @@ impl Shell {
                 let Some(r) = map::data_ref(&req.item) else {
                     return;
                 };
-                let target = match d.store.play_target(&r) {
+                let target = match d.store.play_target(ProfileId::DEFAULT, &r) {
                     Ok(Some(t)) => t,
                     Ok(None) => {
                         eprintln!("ember: nothing to play for {}", req.item.id);
@@ -1467,7 +1468,11 @@ impl Shell {
                     Some(s) if s > 0.0 => url_req.start(s),
                     _ => url_req,
                 };
-                let details = d.store.details(&target.item).ok().flatten();
+                let details = d
+                    .store
+                    .details(ProfileId::DEFAULT, &target.item)
+                    .ok()
+                    .flatten();
                 state.title = target.title.clone();
                 state.can_find_subtitles = matches!(
                     target.item.kind,
@@ -1628,7 +1633,10 @@ impl Shell {
         // Position first (local Trex history), then tear the player down.
         if let (Some(d), What::Vod(item)) = (self.data.as_mut(), &what) {
             if let (Source::Trex, Some(r)) = (item.source, map::data_ref(item)) {
-                if let Err(e) = d.store.record_progress(&r, pos as i64, dur as i64) {
+                if let Err(e) =
+                    d.store
+                        .record_progress(ProfileId::DEFAULT, &r, pos as i64, dur as i64)
+                {
                     eprintln!("ember: history: {}", scrub(&e));
                 }
             }
@@ -1695,9 +1703,12 @@ impl Shell {
                 }
                 Source::Trex => {
                     if let Some(r) = map::data_ref(item) {
-                        let _ =
-                            d.store
-                                .record_progress(&r, s.position() as i64, s.duration() as i64);
+                        let _ = d.store.record_progress(
+                            ProfileId::DEFAULT,
+                            &r,
+                            s.position() as i64,
+                            s.duration() as i64,
+                        );
                     }
                 }
                 _ => {}
@@ -1855,7 +1866,7 @@ impl Shell {
     fn remap_home(&mut self, now: Instant) {
         let Some(d) = &self.data else { return };
         self.home_stale = false;
-        match d.store.home() {
+        match d.store.home(ProfileId::DEFAULT) {
             Ok(h) => {
                 let data = map::home(&h, &mut self.art);
                 self.home.set_data(data, now);

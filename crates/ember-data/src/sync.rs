@@ -24,7 +24,7 @@ use crate::clients::trakt::{Trakt, TraktTitle};
 use crate::clients::xtream::Xtream;
 use crate::clients::{http_client, ClientError};
 use crate::config::Config;
-use crate::model::{ItemRef, Kind, Source};
+use crate::model::{ItemRef, Kind, ProfileId, Source};
 use crate::rows::{self, Clients};
 use crate::store::write::{JellyfinEpisodeRow, JellyfinItemRow};
 use crate::store::{now, Store};
@@ -708,13 +708,11 @@ async fn incremental(eng: Rc<Engine>) {
         failures += 1;
     }
     if let (Some(x), Some(mut store)) = (&eng.clients.xtream, eng.store()) {
-        // Shows in Trex history need their episode list for "next episode".
+        // Shows in any profile's Trex history need their episode list for "next episode".
         let shows: HashSet<String> = store
-            .all_history()
+            .trex_history_series()
             .unwrap_or_default()
             .into_iter()
-            .filter(|h| h.kind == "episode")
-            .map(|h| h.series_id)
             .collect();
         for sid in shows {
             let _ = x.series_info_cached(&mut store, &sid).await;
@@ -913,9 +911,9 @@ async fn full_steps(eng: &Engine, store: &mut Store, problems: &mut Vec<String>)
 /// `wal_checkpoint(TRUNCATE)`; logged when a reader kept the WAL from shrinking.
 fn truncate_wal(eng: &Engine, store: &Store) {
     match store.checkpoint_truncate() {
-        Ok((busy, log, done)) if busy != 0 => eprintln!(
-            "ember sync: wal checkpoint busy ({done} of {log} frames), retried passively"
-        ),
+        Ok((busy, log, done)) if busy != 0 => {
+            eprintln!("ember sync: wal checkpoint busy ({done} of {log} frames), retried passively")
+        }
         Ok(_) => {}
         Err(e) => eng.warn(&format!("wal checkpoint: {e}")),
     }
@@ -1072,19 +1070,32 @@ async fn compute_rows(eng: &Engine, store: &mut Store, problems: &mut Vec<String
             }
         }
     }
-    // Ratings/details for everything Home shows (cheap when cached).
+    // Ratings/details for everything any profile's Home shows (cheap when cached).
     let mut home_items: Vec<ItemRef> = Vec::new();
-    home_items.extend(
-        store
-            .home()
+    for p in profile_ids(store) {
+        for it in store
+            .home(p)
             .map(|h| h.rows.into_iter().flat_map(|r| r.items).map(|c| c.item))
             .into_iter()
-            .flatten(),
-    );
+            .flatten()
+        {
+            if !home_items.contains(&it) {
+                home_items.push(it);
+            }
+        }
+    }
     for it in home_items {
         if it.kind != Kind::Episode {
             rows::ensure_details(store, c, &it).await;
         }
+    }
+}
+
+/// Every profile (at least the default one, should the table be unreadable).
+fn profile_ids(store: &Store) -> Vec<ProfileId> {
+    match store.profiles() {
+        Ok(p) if !p.is_empty() => p.into_iter().map(|p| p.id).collect(),
+        _ => vec![ProfileId::DEFAULT],
     }
 }
 
@@ -1095,17 +1106,25 @@ async fn cache_art(eng: &Engine, store: &Store) {
             urls.push(s.to_string());
         }
     };
-    if let Ok(home) = store.home() {
-        for s in &home.spotlight {
-            push(&s.backdrop);
-            push(&s.logo);
-        }
-        for c in home.rows.iter().flat_map(|r| r.items.iter()) {
-            push(&c.image);
+    for (i, p) in profile_ids(store).into_iter().enumerate() {
+        if let Ok(home) = store.home(p) {
+            if i == 0 {
+                for s in &home.spotlight {
+                    push(&s.backdrop);
+                    push(&s.logo);
+                }
+            }
+            for c in home.rows.iter().flat_map(|r| r.items.iter()) {
+                push(&c.image);
+            }
         }
     }
     for kind in [Kind::Movie, Kind::Show] {
-        for r in store.trex_browse(kind).unwrap_or_default() {
+        // Images only: the same for every profile.
+        for r in store
+            .trex_browse(ProfileId::DEFAULT, kind)
+            .unwrap_or_default()
+        {
             for c in &r.items {
                 push(&c.image);
             }

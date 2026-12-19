@@ -206,7 +206,7 @@ async fn full_sync_fills_every_screen() {
         Some("10.11.11")
     );
 
-    let store = Store::open(&dir.path().join("ember.db")).unwrap();
+    let mut store = Store::open(&dir.path().join("ember.db")).unwrap();
     assert_eq!(store.trex_counts().unwrap(), (4, 1));
     assert!(store.last_sync().unwrap().is_some());
     // Live TV: groups, favourites by name.
@@ -221,13 +221,13 @@ async fn full_sync_fills_every_screen() {
     // Jellyfin walls.
     assert_eq!(
         store
-            .jellyfin_wall(Kind::Movie, WallSort::Title)
+            .jellyfin_wall(ProfileId::DEFAULT, Kind::Movie, WallSort::Title)
             .unwrap()
             .len(),
         2
     );
     // Home: Spotlight from Trakt weekly matched to Jellyfin first, else Trex.
-    let home = store.home().unwrap();
+    let home = store.home(ProfileId::DEFAULT).unwrap();
     let spot: Vec<_> = home.spotlight.iter().map(|s| s.item.clone()).collect();
     assert!(spot.contains(&ItemRef::jf(Kind::Movie, "jm1")), "{spot:?}");
     assert!(
@@ -245,7 +245,21 @@ async fn full_sync_fills_every_screen() {
         matrix.backdrop,
         "https://image.tmdb.org/t/p/w1280/matrixbd.jpg"
     );
-    // Continue Watching: Jellyfin resume movie + next up episode.
+    // Continue Watching is Ember's own history (Jellyfin's Resume / Next Up are not read):
+    // empty after the first sync, then a finished episode leads to the next one.
+    assert!(home.rows.iter().all(|r| r.id != "continue"));
+    store
+        .mark_watched(ProfileId::DEFAULT, &ItemRef::jf(Kind::Episode, "je1"), true)
+        .unwrap();
+    store
+        .record_progress(
+            ProfileId::DEFAULT,
+            &ItemRef::jf(Kind::Movie, "jm1"),
+            1200,
+            6960,
+        )
+        .unwrap();
+    let home = store.home(ProfileId::DEFAULT).unwrap();
     let cw = &home.rows.iter().find(|r| r.id == "continue").unwrap().items;
     let got: Vec<_> = cw
         .iter()
@@ -256,13 +270,23 @@ async fn full_sync_fills_every_screen() {
         vec![("Severance", "S1 · E2"), ("Arrival", "1h 36m left")]
     );
     // Trex browse falls back to the newest titles (too few trending matches for a whole row).
-    assert!(!store.trex_browse(Kind::Movie).unwrap().is_empty());
+    assert!(!store
+        .trex_browse(ProfileId::DEFAULT, Kind::Movie)
+        .unwrap()
+        .is_empty());
 
     // Info → stale details → fetch → Change::Details.
     let item = ItemRef::trex(Kind::Show, "301");
     handle.fetch_details(item.clone());
     wait_for(&mut rx, |c| *c == Change::Details(item.clone())).await;
-    assert_eq!(store.details(&item).unwrap().unwrap().seasons, vec![1]);
+    assert_eq!(
+        store
+            .details(ProfileId::DEFAULT, &item)
+            .unwrap()
+            .unwrap()
+            .seasons,
+        vec![1]
+    );
 
     // Playback stop → Continue Watching refresh → Change::Home.
     let r = PlaybackReport {

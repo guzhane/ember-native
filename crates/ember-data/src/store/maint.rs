@@ -113,7 +113,7 @@ impl Store {
             &self.g(
                 "DELETE FROM trex_episodes WHERE series_id NOT IN (SELECT series_id FROM trex_series)
                  AND series_id NOT IN (SELECT CAST(series_id AS INTEGER) FROM watch_history
-                                       WHERE kind='episode' AND series_id != '')",
+                                       WHERE source='trex' AND kind='episode' AND series_id != '')",
             )?,
             [],
         )?;
@@ -131,11 +131,11 @@ impl Store {
     /// passive checkpoint while a reader holds an old snapshot. Returns `(busy, wal frames,
     /// checkpointed frames)` of the attempt.
     pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64)> {
-        let r: (i64, i64, i64) = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
+        let r: (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
         if r.0 != 0 {
             self.checkpoint()?;
         }
@@ -216,9 +216,18 @@ mod tests {
                 [now() - PURGE_AFTER - 10],
             )
             .unwrap();
-        // Show 3 is in the watch history.
+        // Show 3 is in a (non-default) profile's Trex history; a Jellyfin record whose series
+        // id happens to read "2" keeps nothing.
+        let kids = s.create_profile("Kids", 1).unwrap().id;
         let e3 = crate::model::ItemRef::trex(crate::model::Kind::Episode, "e3");
-        s.record_progress(&e3, 60, 1200).unwrap();
+        s.record_progress(kids, &e3, 60, 1200).unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO watch_history(profile, source, kind, id, series_id, pos, total, updated)
+                 VALUES(1, 'jf', 'episode', 'jfe', '2', 60, 1200, 1)",
+                [],
+            )
+            .unwrap();
         let p = s.purge_caches().unwrap();
         assert_eq!(p.episodes, 1);
         let left: Vec<String> = s
@@ -258,9 +267,7 @@ mod tests {
         let r = s.art_refs().unwrap();
         assert!(r.contains(&crate::art::stem("http://jf/Items/j/Images/Primary")));
         assert!(r.contains(&crate::art::stem("https://media.trakt.tv/m/logo.webp")));
-        assert!(r.contains(&crate::art::stem(
-            "https://image.tmdb.org/t/p/w1280/b.jpg"
-        )));
+        assert!(r.contains(&crate::art::stem("https://image.tmdb.org/t/p/w1280/b.jpg")));
         assert!(!r.contains(&crate::art::stem("http://nothing/x.jpg")));
     }
 

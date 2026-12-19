@@ -144,20 +144,28 @@ async fn only_allowed_libraries_are_synced_and_the_rest_purged() {
     })
     .await
     .expect("library sync");
-    let s = Store::open(&cfg.db_path()).unwrap();
+    let mut s = Store::open(&cfg.db_path()).unwrap();
     let movies: Vec<String> = s
-        .jellyfin_wall(Kind::Movie, WallSort::Title)
+        .jellyfin_wall(ProfileId::DEFAULT, Kind::Movie, WallSort::Title)
         .unwrap()
         .into_iter()
         .map(|c| c.item.id)
         .collect();
     assert_eq!(movies, ["jm1", "jm2"]);
     assert_eq!(
-        s.jellyfin_wall(Kind::Show, WallSort::Title).unwrap().len(),
+        s.jellyfin_wall(ProfileId::DEFAULT, Kind::Show, WallSort::Title)
+            .unwrap()
+            .len(),
         1
     );
+    // Continue Watching is Ember's own history: a record of an item from a dropped library
+    // is left out.
+    for id in ["jm1", "tr1"] {
+        s.record_progress(ProfileId::DEFAULT, &ItemRef::jf(Kind::Movie, id), 600, 6000)
+            .unwrap();
+    }
     let cw: Vec<String> = s
-        .continue_watching()
+        .continue_watching(ProfileId::DEFAULT)
         .unwrap()
         .into_iter()
         .map(|c| c.item.id)
@@ -165,7 +173,10 @@ async fn only_allowed_libraries_are_synced_and_the_rest_purged() {
     assert!(cw.contains(&"jm1".to_string()), "{cw:?}");
     assert!(!cw.contains(&"tr1".to_string()));
     assert!(s
-        .details(&ItemRef::new(Source::Jellyfin, Kind::Movie, "tr1"))
+        .details(
+            ProfileId::DEFAULT,
+            &ItemRef::new(Source::Jellyfin, Kind::Movie, "tr1")
+        )
         .unwrap()
         .is_none());
     drop(sync);

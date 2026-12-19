@@ -12,7 +12,7 @@ use ember_data::clients::jellyfin::Jellyfin;
 use ember_data::clients::xtream::Xtream;
 use ember_data::config::{BazarrConfig, Config, JellyfinConfig, XtreamConfig};
 use ember_data::epg::EpgRow;
-use ember_data::model::ItemRef;
+use ember_data::model::{ItemRef, Kind, ProfileId};
 use ember_data::store::write::{
     JellyfinEpisodeRow, JellyfinItemRow, LiveChannelRow, TrexCatalogue, TrexEpisodeRow,
     TrexMovieRow, TrexSeriesRow,
@@ -126,6 +126,21 @@ fn populated_store(art_file: &std::path::Path) -> Store {
     store.replace_jellyfin_library(&jf_items, &jf_eps).unwrap();
     store
         .set_jellyfin_continue(&[("jfm1".into(), "movie".into(), t - 100)])
+        .unwrap();
+    // Watch state is Ember's own, per profile (the mirror's played/position are not read):
+    // the same state as above, for the default profile.
+    let p = ProfileId::DEFAULT;
+    store
+        .mark_watched(p, &ItemRef::jf(Kind::Movie, "jfm0"), true)
+        .unwrap();
+    store
+        .record_progress(p, &ItemRef::jf(Kind::Movie, "jfm1"), 1800, 7200)
+        .unwrap();
+    store
+        .mark_watched(p, &ItemRef::jf(Kind::Episode, "jfe1"), true)
+        .unwrap();
+    store
+        .record_progress(p, &ItemRef::jf(Kind::Episode, "jfe2"), 900, 3000)
         .unwrap();
 
     // Trex catalogue

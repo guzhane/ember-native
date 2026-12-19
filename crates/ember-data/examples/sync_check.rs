@@ -68,8 +68,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!(
         "jellyfin: {} movies, {} shows",
-        store.jellyfin_wall(Kind::Movie, WallSort::Title)?.len(),
-        store.jellyfin_wall(Kind::Show, WallSort::Title)?.len()
+        store
+            .jellyfin_wall(ProfileId::DEFAULT, Kind::Movie, WallSort::Title)?
+            .len(),
+        store
+            .jellyfin_wall(ProfileId::DEFAULT, Kind::Show, WallSort::Title)?
+            .len()
     );
     println!(
         "live: {} groups, {} favourites",
@@ -150,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let t = Instant::now();
-    let home = store.home()?;
+    let home = store.home(ProfileId::DEFAULT)?;
     println!(
         "home(): {:.1} ms; rows: {}",
         t.elapsed().as_secs_f64() * 1e3,
@@ -181,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     for kind in [Kind::Movie, Kind::Show] {
-        for row in store.trex_browse(kind)? {
+        for row in store.trex_browse(ProfileId::DEFAULT, kind)? {
             println!("trex {:?} {}: {}", kind, row.title, row.items.len());
         }
     }
@@ -209,7 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         q.category = cat.map(|c| c.id.clone());
         q.year = year;
         let t = Instant::now();
-        let p = store.trex_search(&q)?;
+        let p = store.trex_search(ProfileId::DEFAULT, &q)?;
         let ms = t.elapsed().as_secs_f64() * 1e3;
         worst = worst.max(ms);
         println!(

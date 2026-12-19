@@ -10,7 +10,7 @@
 
 mod common;
 
-use ember_data::model::{ItemRef, Kind, TrexQuery, TrexSort};
+use ember_data::model::{ItemRef, Kind, ProfileId, TrexQuery, TrexSort};
 use ember_data::store::Store;
 use std::time::{Duration, Instant};
 
@@ -164,7 +164,7 @@ fn search_filter_and_info_meet_targets() {
     ];
     let mut worst_search = Duration::ZERO;
     for (name, query) in &cases {
-        let (d, page) = time(20, || store.trex_search(query).unwrap());
+        let (d, page) = time(20, || store.trex_search(ProfileId::DEFAULT, query).unwrap());
         println!(
             "{name:<32} {:>8.3} ms  total={:>6} page={}",
             d.as_secs_f64() * 1e3,
@@ -201,12 +201,14 @@ fn search_filter_and_info_meet_targets() {
             ItemRef::trex(Kind::Show, cat.series[10].series_id.to_string()),
         ),
     ] {
-        let (d, det) = time(50, || store.details(&item).unwrap());
+        let (d, det) = time(50, || store.details(ProfileId::DEFAULT, &item).unwrap());
         assert!(det.is_some());
         println!("{name:<32} {:>8.3} ms", d.as_secs_f64() * 1e3);
         worst_info = worst_info.max(d);
     }
-    let (d, _) = time(20, || store.trex_browse(Kind::Movie).unwrap());
+    let (d, _) = time(20, || {
+        store.trex_browse(ProfileId::DEFAULT, Kind::Movie).unwrap()
+    });
     println!(
         "{:<32} {:>8.3} ms",
         "trex browse rows",

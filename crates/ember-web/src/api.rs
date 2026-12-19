@@ -13,6 +13,7 @@ use ember_data::clients::mdblist::LookupIds;
 use ember_data::clients::opensubtitles::OpenSubtitles;
 use ember_data::clients::xtream::parse_series_info;
 use ember_data::model as dm;
+use ember_data::model::ProfileId;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -49,11 +50,11 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
         let last_sync = store.last_sync().ok().flatten();
         let has_jf = state.jellyfin.is_some()
             || !store
-                .jellyfin_wall(dm::Kind::Movie, dm::WallSort::DateAdded)
+                .jellyfin_wall(ProfileId::DEFAULT, dm::Kind::Movie, dm::WallSort::DateAdded)
                 .unwrap_or_default()
                 .is_empty()
             || !store
-                .jellyfin_wall(dm::Kind::Show, dm::WallSort::DateAdded)
+                .jellyfin_wall(ProfileId::DEFAULT, dm::Kind::Show, dm::WallSort::DateAdded)
                 .unwrap_or_default()
                 .is_empty();
         let (tm, ts) = store.trex_counts().unwrap_or((0, 0));
@@ -88,7 +89,7 @@ pub async fn home(State(state): State<Arc<AppState>>) -> Response {
     let data = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.home()
+        store.home(ProfileId::DEFAULT)
     };
     let home = match data {
         Ok(h) => h,
@@ -211,7 +212,7 @@ pub async fn jellyfin(
     let cards = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.jellyfin_wall(kind, wall_sort)
+        store.jellyfin_wall(ProfileId::DEFAULT, kind, wall_sort)
     };
     let cards = match cards {
         Ok(c) => c,
@@ -284,7 +285,7 @@ pub async fn trex_browse(
     let data = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        let rows = store.trex_browse(kind);
+        let rows = store.trex_browse(ProfileId::DEFAULT, kind);
         let cats = store.trex_categories(kind);
         let years = store.trex_years(kind);
         match (rows, cats, years) {
@@ -410,7 +411,7 @@ pub async fn trex_search(
     let page = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.trex_search(&dq)
+        store.trex_search(ProfileId::DEFAULT, &dq)
     };
     let page = match page {
         Ok(p) => p,
@@ -510,16 +511,20 @@ async fn fetch_stale_details(state: Arc<AppState>, item: dm::ItemRef) {
     if let Some(mdb) = state.mdblist.clone() {
         let ids: Option<(dm::Kind, LookupIds)> = {
             let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.details(&item).ok().flatten().map(|d| {
-                (
-                    d.item.kind,
-                    LookupIds {
-                        imdb: d.imdb,
-                        tmdb: d.tmdb,
-                        tvdb: None,
-                    },
-                )
-            })
+            store
+                .details(ProfileId::DEFAULT, &item)
+                .ok()
+                .flatten()
+                .map(|d| {
+                    (
+                        d.item.kind,
+                        LookupIds {
+                            imdb: d.imdb,
+                            tmdb: d.tmdb,
+                            tvdb: None,
+                        },
+                    )
+                })
         };
         if let Some((kind, ids)) = ids {
             if kind != dm::Kind::Episode {
@@ -640,7 +645,7 @@ pub async fn info(
     let (details, completely_missing) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        let d = match store.details(&item_ref) {
+        let d = match store.details(ProfileId::DEFAULT, &item_ref) {
             Ok(Some(d)) => d,
             Ok(None) => return json_err(StatusCode::NOT_FOUND, "item not found"),
             Err(e) => {
@@ -683,7 +688,11 @@ pub async fn info(
             if completely_missing {
                 let _ = tokio::time::timeout(Duration::from_millis(1500), rx).await;
                 let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-                store.details(&item_ref).ok().flatten().unwrap_or(details)
+                store
+                    .details(ProfileId::DEFAULT, &item_ref)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(details)
             } else {
                 details
             }
@@ -696,7 +705,9 @@ pub async fn info(
 
     let first_season_eps = if let Some(&s1) = details.seasons.first() {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.episodes(&details.item, s1).unwrap_or_default()
+        store
+            .episodes(ProfileId::DEFAULT, &details.item, s1)
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -766,7 +777,7 @@ pub async fn episodes(
     let eps = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        store.episodes(&show, season)
+        store.episodes(ProfileId::DEFAULT, &show, season)
     };
     let eps = match eps {
         Ok(e) => e,
@@ -1023,10 +1034,10 @@ pub async fn play(
     let resolved = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_indices_if_changed(&store);
-        match store.play_target(&req_ref) {
+        match store.play_target(ProfileId::DEFAULT, &req_ref) {
             Ok(Some(t)) => {
                 let fileinfo = store
-                    .details(&t.item)
+                    .details(ProfileId::DEFAULT, &t.item)
                     .ok()
                     .flatten()
                     .map(|d| d.fileinfo)
@@ -1359,6 +1370,7 @@ pub async fn progress(
             let res = {
                 let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
                 store.record_progress(
+                    ProfileId::DEFAULT,
                     &item_ref,
                     body.position_secs.max(0.0) as i64,
                     body.duration_secs.max(0.0) as i64,
@@ -1418,7 +1430,7 @@ pub async fn watched(
     let item_ref = dm::ItemRef::new(source, kind, body.id.clone());
     let res = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.mark_watched(&item_ref, body.watched)
+        store.mark_watched(ProfileId::DEFAULT, &item_ref, body.watched)
     };
     if let Err(e) = res {
         eprintln!("ember-web: mark_watched: {e}");
@@ -1455,7 +1467,7 @@ pub async fn mylist(
     let item_ref = dm::ItemRef::new(source, kind, body.id);
     let res = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.toggle_my_list(&item_ref)
+        store.toggle_my_list(ProfileId::DEFAULT, &item_ref)
     };
     match res {
         Ok(in_my_list) => Json(MyListResDto { in_my_list }).into_response(),

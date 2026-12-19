@@ -9,7 +9,7 @@
 //! statement. The index is rebuilt when the live catalogue generation changes.
 
 use super::{Result, Store};
-use crate::model::{Card, ItemRef, Kind, Page, TrexQuery, TrexSort};
+use crate::model::{Card, ItemRef, Kind, Page, ProfileId, TrexQuery, TrexSort};
 use crate::text::{norm, wall_poster};
 use rusqlite::params_from_iter;
 use std::collections::HashMap;
@@ -215,7 +215,7 @@ impl Store {
     /// title; 1–2 characters: the start of a title word), category and year, newest first (or
     /// by rating), one copy per title unless a category is chosen (then exactly that
     /// category's entries). Returns one page plus the exact total for virtual scrolling.
-    pub fn trex_search(&self, q: &TrexQuery) -> Result<Page<Card>> {
+    pub fn trex_search(&self, profile: ProfileId, q: &TrexQuery) -> Result<Page<Card>> {
         self.prepare_search()?;
         let show = q.kind == Kind::Show;
         let text = norm(&q.text);
@@ -233,7 +233,7 @@ impl Store {
                 total,
             )
         };
-        let items = self.trex_cards(show, &ids)?;
+        let items = self.trex_cards(profile, show, &ids)?;
         Ok(Page {
             total,
             offset: q.offset,
@@ -241,8 +241,8 @@ impl Store {
         })
     }
 
-    /// Cards for `ids` in that order, with Trex watch state, in one statement.
-    fn trex_cards(&self, show: bool, ids: &[i64]) -> Result<Vec<Card>> {
+    /// Cards for `ids` in that order, with `profile`'s watch state, in one statement.
+    fn trex_cards(&self, profile: ProfileId, show: bool, ids: &[i64]) -> Result<Vec<Card>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -252,9 +252,11 @@ impl Store {
             ("trex_movies", "stream_id", "icon", "movie", Kind::Movie)
         };
         let marks = vec!["?"; ids.len()].join(",");
+        let p = profile.0; // an integer: safe to inline ahead of the id list
         let sql = self.g(&format!(
             "SELECT x.{idc}, x.title, x.year, x.{img}, w.finished, w.pos, w.total FROM {t} x
-             LEFT JOIN watch_history w ON w.kind = '{hk}' AND w.id = CAST(x.{idc} AS TEXT)
+             LEFT JOIN watch_history w ON w.profile = {p} AND w.source = 'trex' AND w.kind = '{hk}'
+                                          AND w.id = CAST(x.{idc} AS TEXT)
              WHERE x.{idc} IN ({marks})"
         ))?;
         let mut st = self.conn.prepare_cached(&sql)?;

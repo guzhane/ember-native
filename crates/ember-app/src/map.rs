@@ -3,6 +3,7 @@
 //! [`Art::resolve`]: the renderer only draws local files.
 
 use ember_data::model as dm;
+use ember_data::model::ProfileId;
 use ember_data::store::Store;
 use ember_ui::info::{EpisodeView, InfoView, NextUp, Person, Ratings, SeasonView};
 use ember_ui::jellyfin::wall::{Poster, Tag};
@@ -132,7 +133,7 @@ pub fn poster(c: &dm::Card, art: &mut Art, tag: Tag) -> Poster {
 pub fn jellyfin(store: &Store, art: &mut Art) -> Res<JellyfinData> {
     let wall = |kind, art: &mut Art| -> Res<Vec<Poster>> {
         let cards = store
-            .jellyfin_wall(kind, dm::WallSort::DateAdded)
+            .jellyfin_wall(ProfileId::DEFAULT, kind, dm::WallSort::DateAdded)
             .map_err(err)?;
         Ok(cards
             .iter()
@@ -156,7 +157,7 @@ pub fn jellyfin(store: &Store, art: &mut Art) -> Res<JellyfinData> {
 
 pub fn trex(store: &Store, art: &mut Art) -> Res<TrexData> {
     let tab = |kind, art: &mut Art| -> Res<TrexTab> {
-        let rows = store.trex_browse(kind).map_err(err)?;
+        let rows = store.trex_browse(ProfileId::DEFAULT, kind).map_err(err)?;
         let row = |id: &str, art: &mut Art, ranked: bool| -> Vec<Poster> {
             rows.iter()
                 .find(|r| r.id == id)
@@ -211,7 +212,7 @@ pub fn trex_page(
     dq.offset = q.offset;
     dq.limit = q.limit;
     let t0 = std::time::Instant::now();
-    let page = store.trex_search(&dq).map_err(err)?;
+    let page = store.trex_search(ProfileId::DEFAULT, &dq).map_err(err)?;
     let t1 = std::time::Instant::now();
     let items = page
         .items
@@ -359,14 +360,16 @@ pub fn info(store: &Store, item: &ItemRef, art: &mut Art) -> Res<Option<(InfoVie
     let Some(r) = data_ref(item) else {
         return Ok(None);
     };
-    let Some(d) = store.details(&r).map_err(err)? else {
+    let Some(d) = store.details(ProfileId::DEFAULT, &r).map_err(err)? else {
         return Ok(None);
     };
     let mut seasons = Vec::new();
     let mut next_up = None;
     if d.item.kind == dm::Kind::Show {
         for &n in &d.seasons {
-            let eps = store.episodes(&d.item, n).map_err(err)?;
+            let eps = store
+                .episodes(ProfileId::DEFAULT, &d.item, n)
+                .map_err(err)?;
             if let Some(p) = &d.play {
                 if let Some(e) = eps.iter().find(|e| &e.item == p) {
                     next_up = Some(NextUp {
@@ -471,7 +474,7 @@ mod tests {
     fn empty_store_maps_to_empty_views() {
         let store = Store::open_in_memory().unwrap();
         let mut art = Art::offline();
-        let h = store.home().unwrap();
+        let h = store.home(ProfileId::DEFAULT).unwrap();
         let home = home(&h, &mut art);
         assert!(home.spots.is_empty());
         assert!(jellyfin(&store, &mut art).unwrap().movies.is_empty());

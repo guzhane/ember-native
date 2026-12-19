@@ -95,6 +95,48 @@ impl fmt::Display for ItemRef {
     }
 }
 
+/// A household profile. Watch history and My List are kept per profile
+/// ([`crate::store::Store::profiles`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProfileId(pub i64);
+
+impl ProfileId {
+    /// Profile 1 (`Home`): always exists, cannot be deleted, owns the Jellyfin server writes.
+    pub const DEFAULT: ProfileId = ProfileId(1);
+}
+
+impl fmt::Display for ProfileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A profile as the picker and Settings show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub id: ProfileId,
+    pub name: String,
+    /// Index into the 8-colour avatar palette (0..8).
+    pub color: u8,
+    pub has_pin: bool,
+    /// Up-next autoplay of the next episode.
+    pub autoplay: bool,
+}
+
+/// The episode after another one ([`crate::store::Store::next_episode`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextEpisode {
+    pub item: ItemRef,
+    pub show_title: String,
+    pub season: i32,
+    pub episode: i32,
+    /// Episode title (may be empty).
+    pub title: String,
+    /// Episode thumb, else the show's backdrop; local path or URL like [`Episode::thumb`].
+    /// `None` when neither is known.
+    pub thumb: Option<String>,
+}
+
 /// Card shape of a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {

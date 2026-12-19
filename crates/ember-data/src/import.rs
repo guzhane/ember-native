@@ -11,7 +11,7 @@
 //!   resume point or play count, and its resume bookmarks are Jellyfin items whose positions
 //!   the Jellyfin server already keeps. So there is no history to import.
 
-use crate::model::{ItemRef, Kind, Source};
+use crate::model::{ItemRef, Kind, ProfileId, Source};
 use crate::store::{Result, Store};
 use crate::text::match_key;
 use rusqlite::params;
@@ -37,13 +37,15 @@ fn kind_of(k: &str) -> Option<Kind> {
     }
 }
 
-/// Adds the entries of an old `mylist.json` to My List, keeping their `added` times.
+/// Adds the entries of an old `mylist.json` to `profile`'s My List, keeping their `added`
+/// times.
 /// Library (`lib`) entries are Kodi library ids, so they are matched to the Jellyfin library by
 /// IMDb id when `lib_imdb` has one (`"movie:279" → "tt0399146"`, from Kodi's `uniqueid`
 /// table), else by title (only when exactly one item matches). Trex entries keep their
 /// provider ids.
 pub fn import_my_list(
     store: &mut Store,
+    profile: ProfileId,
     mylist: &Value,
     lib_imdb: &HashMap<String, String>,
 ) -> Result<MyListImport> {
@@ -112,7 +114,7 @@ pub fn import_my_list(
             }
         };
         let Some(item) = item else { continue };
-        if store.add_to_my_list(&item, added)? {
+        if store.add_to_my_list(profile, &item, added)? {
             out.added.push((item, title));
         } else {
             out.present.push((item, title));
@@ -162,20 +164,20 @@ mod tests {
             "trex:show:42617": {"title": "Some Show", "src": "trex", "kind": "tvshow", "id": 42617, "added": 3}
         });
         let imdb: HashMap<String, String> = [("movie:279".into(), "tt0399146".into())].into();
-        let r = import_my_list(&mut s, &mylist, &imdb).unwrap();
+        let r = import_my_list(&mut s, ProfileId::DEFAULT, &mylist, &imdb).unwrap();
         let added: Vec<_> = r.added.iter().map(|(i, _)| i.to_string()).collect();
         assert_eq!(added.len(), 2, "{r:?}");
         assert!(added.contains(&ItemRef::new(Source::Jellyfin, Kind::Movie, "d57").to_string()));
         assert!(added.contains(&ItemRef::trex(Kind::Show, "42617").to_string()));
         assert_eq!(r.skipped.len(), 2, "{:?}", r.skipped);
         // Kept the old time: it sorts after the newer show.
-        let ml = s.my_list().unwrap();
+        let ml = s.my_list(ProfileId::DEFAULT).unwrap();
         assert_eq!(
             ml[0].item,
             ItemRef::new(Source::Jellyfin, Kind::Movie, "d57")
         );
         // Running it again changes nothing.
-        let again = import_my_list(&mut s, &mylist, &imdb).unwrap();
+        let again = import_my_list(&mut s, ProfileId::DEFAULT, &mylist, &imdb).unwrap();
         assert!(again.added.is_empty());
         assert_eq!(again.present.len(), 2);
     }

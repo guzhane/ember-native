@@ -108,12 +108,15 @@ fn search_dedupes_unless_category_chosen() {
     let s = store();
     let mut q = TrexQuery::new(Kind::Movie);
     q.text = "matrix".into();
-    let p = s.trex_search(&q).unwrap();
+    let p = s.trex_search(ProfileId::DEFAULT, &q).unwrap();
     // One copy of The Matrix (the non-4K one), newest first.
     assert_eq!(ids(&p), vec!["3", "1"]);
     assert_eq!(p.total, 2);
     q.category = Some("2".into());
-    assert_eq!(ids(&s.trex_search(&q).unwrap()), vec!["2"]);
+    assert_eq!(
+        ids(&s.trex_search(ProfileId::DEFAULT, &q).unwrap()),
+        vec!["2"]
+    );
 }
 
 #[test]
@@ -121,18 +124,27 @@ fn search_is_substring_and_normalised() {
     let s = store();
     let mut q = TrexQuery::new(Kind::Movie);
     q.text = "AMEL".into();
-    assert_eq!(ids(&s.trex_search(&q).unwrap()), vec!["4"]);
+    assert_eq!(
+        ids(&s.trex_search(ProfileId::DEFAULT, &q).unwrap()),
+        vec!["4"]
+    );
     q.text = "rix rel".into(); // mid-word substring across words
-    assert_eq!(ids(&s.trex_search(&q).unwrap()), vec!["3"]);
+    assert_eq!(
+        ids(&s.trex_search(ProfileId::DEFAULT, &q).unwrap()),
+        vec!["3"]
+    );
     q.text = "ix".into(); // 1–2 characters: word prefixes only
-    assert_eq!(s.trex_search(&q).unwrap().total, 0);
+    assert_eq!(s.trex_search(ProfileId::DEFAULT, &q).unwrap().total, 0);
     q.text = "Ma".into();
-    assert_eq!(ids(&s.trex_search(&q).unwrap()), vec!["3", "1"]);
+    assert_eq!(
+        ids(&s.trex_search(ProfileId::DEFAULT, &q).unwrap()),
+        vec!["3", "1"]
+    );
     q.text = "\"OR -x*".into(); // query-language characters are plain text
-    assert_eq!(s.trex_search(&q).unwrap().total, 0);
+    assert_eq!(s.trex_search(ProfileId::DEFAULT, &q).unwrap().total, 0);
     let mut q = TrexQuery::new(Kind::Show);
     q.text = "dark".into();
-    assert_eq!(s.trex_search(&q).unwrap().total, 2);
+    assert_eq!(s.trex_search(ProfileId::DEFAULT, &q).unwrap().total, 2);
 }
 
 #[test]
@@ -140,19 +152,28 @@ fn search_pages_and_filters_by_year() {
     let s = store();
     let mut q = TrexQuery::new(Kind::Movie);
     q.limit = 2;
-    let p1 = s.trex_search(&q).unwrap();
+    let p1 = s.trex_search(ProfileId::DEFAULT, &q).unwrap();
     q.offset = 2;
-    let p2 = s.trex_search(&q).unwrap();
+    let p2 = s.trex_search(ProfileId::DEFAULT, &q).unwrap();
     assert_eq!(p1.total, 4);
     assert_eq!(ids(&p1), vec!["5", "3"]);
     assert_eq!(ids(&p2), vec!["1", "4"]);
     let mut q = TrexQuery::new(Kind::Movie);
     q.year = Some(2001);
-    assert_eq!(ids(&s.trex_search(&q).unwrap()), vec!["4"]);
+    assert_eq!(
+        ids(&s.trex_search(ProfileId::DEFAULT, &q).unwrap()),
+        vec!["4"]
+    );
     q.year = None;
     q.sort = TrexSort::Rating;
     assert_eq!(
-        s.trex_search(&q).unwrap().items.last().unwrap().item.id,
+        s.trex_search(ProfileId::DEFAULT, &q)
+            .unwrap()
+            .items
+            .last()
+            .unwrap()
+            .item
+            .id,
         "5",
         "CAM last"
     );
@@ -166,7 +187,9 @@ fn search_pages_and_filters_by_year() {
 #[test]
 fn posters_use_w185_on_walls() {
     let s = store();
-    let p = s.trex_search(&TrexQuery::new(Kind::Movie)).unwrap();
+    let p = s
+        .trex_search(ProfileId::DEFAULT, &TrexQuery::new(Kind::Movie))
+        .unwrap();
     assert!(
         p.items.iter().all(|c| c.image.contains("/t/p/w185/")),
         "{:?}",
@@ -177,7 +200,7 @@ fn posters_use_w185_on_walls() {
 #[test]
 fn browse_falls_back_to_newest_without_cam() {
     let s = store();
-    let rows = s.trex_browse(Kind::Movie).unwrap();
+    let rows = s.trex_browse(ProfileId::DEFAULT, Kind::Movie).unwrap();
     assert_eq!(rows[0].id, "trex_new");
     let got: Vec<_> = rows[0].items.iter().map(|c| c.item.id.as_str()).collect();
     assert_eq!(got, vec!["3", "1", "4"]);
@@ -188,65 +211,92 @@ fn trex_history_rules() {
     let mut s = store();
     let m = ItemRef::trex(Kind::Movie, "3");
     assert!(
-        !s.record_progress(&m, 10, 6000).unwrap(),
+        !s.record_progress(ProfileId::DEFAULT, &m, 10, 6000).unwrap(),
         "under 30 s is ignored"
     );
-    assert!(s.record_progress(&m, 600, 6000).unwrap());
+    assert!(s
+        .record_progress(ProfileId::DEFAULT, &m, 600, 6000)
+        .unwrap());
     let mut q = TrexQuery::new(Kind::Movie);
     q.text = "reloaded".into();
-    let card = &s.trex_search(&q).unwrap().items[0];
+    let card = &s.trex_search(ProfileId::DEFAULT, &q).unwrap().items[0];
     assert!(
         (card.progress - 0.1).abs() < 1e-6 && !card.watched,
         "search cards carry watch state"
     );
-    let d = s.details(&m).unwrap().unwrap();
+    let d = s.details(ProfileId::DEFAULT, &m).unwrap().unwrap();
     assert_eq!((d.play_label.as_str(), d.resume_secs), ("Resume", 600));
     // watched keeps the position; unwatched brings it back in progress
-    s.mark_watched(&m, true).unwrap();
-    assert!(s.details(&m).unwrap().unwrap().watched);
-    assert!(s.continue_watching().unwrap().is_empty());
-    s.mark_watched(&m, false).unwrap();
-    assert_eq!(s.continue_watching().unwrap()[0].item, m);
+    s.mark_watched(ProfileId::DEFAULT, &m, true).unwrap();
+    assert!(s.details(ProfileId::DEFAULT, &m).unwrap().unwrap().watched);
+    assert!(s.continue_watching(ProfileId::DEFAULT).unwrap().is_empty());
+    s.mark_watched(ProfileId::DEFAULT, &m, false).unwrap();
+    assert_eq!(s.continue_watching(ProfileId::DEFAULT).unwrap()[0].item, m);
     // unwatched without a real position forgets the record
     let m4 = ItemRef::trex(Kind::Movie, "4");
-    s.mark_watched(&m4, true).unwrap();
-    s.mark_watched(&m4, false).unwrap();
-    assert_eq!(s.details(&m4).unwrap().unwrap().play_label, "Play");
+    s.mark_watched(ProfileId::DEFAULT, &m4, true).unwrap();
+    s.mark_watched(ProfileId::DEFAULT, &m4, false).unwrap();
+    assert_eq!(
+        s.details(ProfileId::DEFAULT, &m4)
+            .unwrap()
+            .unwrap()
+            .play_label,
+        "Play"
+    );
     // finishing (≥ 92 %) counts as watched
-    s.record_progress(&m4, 5600, 6000).unwrap();
-    assert!(s.details(&m4).unwrap().unwrap().watched);
+    s.record_progress(ProfileId::DEFAULT, &m4, 5600, 6000)
+        .unwrap();
+    assert!(s.details(ProfileId::DEFAULT, &m4).unwrap().unwrap().watched);
 }
 
 #[test]
 fn trex_show_next_episode_and_latest_only() {
     let mut s = store();
     let show = ItemRef::trex(Kind::Show, "10");
-    let d = s.details(&show).unwrap().unwrap();
+    let d = s.details(ProfileId::DEFAULT, &show).unwrap().unwrap();
     assert_eq!(d.play_label, "Play S1 · E1");
     assert_eq!(d.seasons, vec![1, 2]);
-    s.record_progress(&ItemRef::trex(Kind::Episode, "101"), 2900, 3000)
-        .unwrap(); // finished
-    let d = s.details(&show).unwrap().unwrap();
+    s.record_progress(
+        ProfileId::DEFAULT,
+        &ItemRef::trex(Kind::Episode, "101"),
+        2900,
+        3000,
+    )
+    .unwrap(); // finished
+    let d = s.details(ProfileId::DEFAULT, &show).unwrap().unwrap();
     assert_eq!(
         (d.play_label.as_str(), d.play.clone().unwrap().id.as_str()),
         ("Play S1 · E2", "102")
     );
-    s.record_progress(&ItemRef::trex(Kind::Episode, "102"), 300, 3000)
-        .unwrap();
-    let d = s.details(&show).unwrap().unwrap();
+    s.record_progress(
+        ProfileId::DEFAULT,
+        &ItemRef::trex(Kind::Episode, "102"),
+        300,
+        3000,
+    )
+    .unwrap();
+    let d = s.details(ProfileId::DEFAULT, &show).unwrap().unwrap();
     assert_eq!(d.play_label, "Resume S1 · E2");
     // Continue Watching shows the in-progress episode with the show title, once per show.
-    let cw = s.continue_watching().unwrap();
+    let cw = s.continue_watching(ProfileId::DEFAULT).unwrap();
     assert_eq!(cw.len(), 1);
     assert_eq!(
         (cw[0].title.as_str(), cw[0].sub.as_str()),
         ("Dark", "S1 · E2")
     );
     // finishing the last season's episode moves on across seasons
-    s.record_progress(&ItemRef::trex(Kind::Episode, "102"), 3000, 3000)
-        .unwrap();
-    assert_eq!(s.continue_watching().unwrap()[0].sub, "S2 · E1");
-    let eps = s.episodes(&show, 1).unwrap();
+    s.record_progress(
+        ProfileId::DEFAULT,
+        &ItemRef::trex(Kind::Episode, "102"),
+        3000,
+        3000,
+    )
+    .unwrap();
+    assert_eq!(
+        s.continue_watching(ProfileId::DEFAULT).unwrap()[0].sub,
+        "S2 · E1"
+    );
+    let eps = s.episodes(ProfileId::DEFAULT, &show, 1).unwrap();
     assert!(
         eps.iter().all(|e| e.watched),
         "earlier episodes count as watched"
@@ -272,55 +322,7 @@ fn jf_movie(id: &str, title: &str, pos: i64, played: bool, lp: i64) -> JellyfinI
     }
 }
 
-#[test]
-fn continue_watching_merges_sources_by_recency() {
-    let mut s = store();
-    let show = JellyfinItemRow {
-        id: "S".into(),
-        kind: "show".into(),
-        title: "Severance".into(),
-        sort_name: "Severance".into(),
-        ..Default::default()
-    };
-    let e = JellyfinEpisodeRow {
-        id: "E2".into(),
-        series_id: "S".into(),
-        series_name: "Severance".into(),
-        season: 1,
-        episode: 2,
-        runtime_secs: 3000,
-        ..Default::default()
-    };
-    s.replace_jellyfin_library(&[jf_movie("M", "Heat", 1200, false, 0), show], &[e])
-        .unwrap();
-    s.set_jellyfin_continue(&[
-        ("M".into(), "movie".into(), 100),
-        ("E2".into(), "episode".into(), 4_000_000_000),
-    ])
-    .unwrap();
-    s.record_progress(&ItemRef::trex(Kind::Movie, "3"), 600, 6000)
-        .unwrap(); // updated = now
-    let cw = s.continue_watching().unwrap();
-    let got: Vec<_> = cw
-        .iter()
-        .map(|c| (c.title.as_str(), c.sub.as_str()))
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            ("Severance", "S1 · E2"),
-            ("Matrix Reloaded", "1h 30m left"),
-            ("Heat", "1h 20m left")
-        ]
-    );
-    assert!((cw[2].progress - 0.2).abs() < 1e-6);
-    let home = s.home().unwrap();
-    assert_eq!(home.rows[0].kind, RowKind::Landscape);
-}
-
-#[test]
-fn jellyfin_details_and_mark_watched() {
-    let mut s = store();
+fn severance(eps: &[(&str, i32, i32)]) -> (JellyfinItemRow, Vec<JellyfinEpisodeRow>) {
     let show = JellyfinItemRow {
         id: "S".into(),
         kind: "show".into(),
@@ -329,58 +331,349 @@ fn jellyfin_details_and_mark_watched() {
         year: Some(2022),
         ..Default::default()
     };
-    let mk = |id: &str, e: i32, played: bool| JellyfinEpisodeRow {
-        id: id.into(),
-        series_id: "S".into(),
-        series_name: "Severance".into(),
-        season: 1,
-        episode: e,
-        played,
-        last_played: if played { 10 } else { 0 },
-        runtime_secs: 3000,
-        fileinfo: "4K · Dolby Vision".into(),
-        ..Default::default()
-    };
-    s.replace_jellyfin_library(
-        &[jf_movie("M", "Heat", 1200, false, 0), show],
-        &[mk("e1", 1, true), mk("e2", 2, false)],
-    )
-    .unwrap();
-    let d = s.details(&ItemRef::jf(Kind::Show, "S")).unwrap().unwrap();
-    assert_eq!(d.play_label, "Play S1 · E2");
+    let eps = eps
+        .iter()
+        .map(|(id, s, e)| JellyfinEpisodeRow {
+            id: (*id).into(),
+            series_id: "S".into(),
+            series_name: "Severance".into(),
+            season: *s,
+            episode: *e,
+            title: format!("Episode {e}"),
+            runtime_secs: 3000,
+            fileinfo: "4K · Dolby Vision".into(),
+            ..Default::default()
+        })
+        .collect();
+    (show, eps)
+}
+
+#[test]
+fn continue_watching_merges_sources() {
+    let mut s = store();
+    let (show, eps) = severance(&[("E1", 1, 1), ("E2", 1, 2)]);
+    s.replace_jellyfin_library(&[jf_movie("M", "Heat", 1200, false, 0), show], &eps)
+        .unwrap();
+    // Jellyfin's own Continue Watching is not read any more.
+    s.set_jellyfin_continue(&[("M".into(), "movie".into(), 100)])
+        .unwrap();
+    assert!(s.continue_watching(ProfileId::DEFAULT).unwrap().is_empty());
+    let p = ProfileId::DEFAULT;
+    s.record_progress(p, &ItemRef::jf(Kind::Movie, "M"), 1200, 6000)
+        .unwrap();
+    s.record_progress(p, &ItemRef::jf(Kind::Episode, "E1"), 2900, 3000)
+        .unwrap(); // finished: next episode
+    s.record_progress(p, &ItemRef::trex(Kind::Movie, "3"), 600, 6000)
+        .unwrap();
+    let cw = s.continue_watching(p).unwrap();
+    let mut got: Vec<_> = cw
+        .iter()
+        .map(|c| (c.title.as_str(), c.sub.as_str()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("Heat", "1h 20m left"),
+            ("Matrix Reloaded", "1h 30m left"),
+            ("Severance", "S1 · E2"),
+        ]
+    );
+    let heat = cw.iter().find(|c| c.title == "Heat").unwrap();
+    assert!((heat.progress - 0.2).abs() < 1e-6);
+    let home = s.home(p).unwrap();
+    assert_eq!(home.rows[0].kind, RowKind::Landscape);
+}
+
+#[test]
+fn jellyfin_details_and_mark_watched() {
+    let mut s = store();
+    let (show, mut eps) = severance(&[("e1", 1, 1), ("e2", 1, 2)]);
+    eps[0].played = true; // Jellyfin's flag: ignored
+    s.replace_jellyfin_library(&[jf_movie("M", "Heat", 1200, false, 0), show], &eps)
+        .unwrap();
+    let p = ProfileId::DEFAULT;
+    let sh = ItemRef::jf(Kind::Show, "S");
+    let d = s.details(p, &sh).unwrap().unwrap();
+    assert_eq!(d.play_label, "Play S1 · E1");
     assert_eq!(d.meta, "2022 · 1 season");
     assert_eq!(d.fileinfo, "4K · Dolby Vision");
+    s.mark_watched(p, &ItemRef::jf(Kind::Episode, "e1"), true)
+        .unwrap();
+    assert_eq!(
+        s.details(p, &sh).unwrap().unwrap().play_label,
+        "Play S1 · E2"
+    );
     let m = ItemRef::jf(Kind::Movie, "M");
-    let d = s.details(&m).unwrap().unwrap();
+    let d = s.details(p, &m).unwrap().unwrap();
     assert_eq!(
         (d.play_label.as_str(), d.meta.as_str()),
-        ("Resume", "2020 · 1h 40m · Drama, Crime")
+        ("Play", "2020 · 1h 40m · Drama, Crime")
     );
-    s.mark_watched(&m, true).unwrap();
-    let d = s.details(&m).unwrap().unwrap();
+    s.record_progress(p, &m, 1200, 6000).unwrap();
+    assert_eq!(s.details(p, &m).unwrap().unwrap().play_label, "Resume");
+    s.mark_watched(p, &m, true).unwrap();
+    let d = s.details(p, &m).unwrap().unwrap();
     assert!(d.watched && d.play_label == "Play");
-    let wall = s.jellyfin_wall(Kind::Movie, WallSort::Title).unwrap();
+    let wall = s.jellyfin_wall(p, Kind::Movie, WallSort::Title).unwrap();
     assert!(wall[0].watched);
+    // Unwatched brings the position back (Ember's rule, as for Trex).
+    s.mark_watched(p, &m, false).unwrap();
+    let d = s.details(p, &m).unwrap().unwrap();
+    assert_eq!((d.watched, d.resume_secs), (false, 1200));
+}
+
+#[test]
+fn jellyfin_episodes_keep_their_own_records() {
+    let mut s = store();
+    let (show, eps) = severance(&[("x0", 0, 1), ("a1", 1, 1), ("a2", 1, 2), ("b1", 2, 1)]);
+    s.replace_jellyfin_library(&[show], &eps).unwrap();
+    let p = ProfileId::DEFAULT;
+    let sh = ItemRef::jf(Kind::Show, "S");
+    let ep = |id: &str| ItemRef::jf(Kind::Episode, id);
+    // Out of order: S2E1 watched, S1E1 in progress. No sibling delete for Jellyfin.
+    s.mark_watched(p, &ep("b1"), true).unwrap();
+    s.record_progress(p, &ep("a1"), 600, 3000).unwrap();
+    let e1 = s.episodes(p, &sh, 1).unwrap();
+    assert_eq!(
+        e1.iter()
+            .map(|e| (e.item.id.as_str(), e.watched, e.resume_secs))
+            .collect::<Vec<_>>(),
+        vec![("a1", false, 600), ("a2", false, 0)]
+    );
+    assert!(s.episodes(p, &sh, 2).unwrap()[0].watched);
+    let t = s.play_target(p, &ep("a1")).unwrap().unwrap();
+    assert_eq!(
+        (t.resume_secs, t.title.as_str()),
+        (600, "Severance S1 · E1")
+    );
+    let d = s.details(p, &ep("a1")).unwrap().unwrap();
+    assert_eq!((d.play_label.as_str(), d.resume_secs), ("Resume", 600));
+    assert!(s.details(p, &ep("b1")).unwrap().unwrap().watched);
+    assert!(!s.card(p, &sh).unwrap().unwrap().watched);
+    // Show watched: every regular episode finished (positions kept for "unwatched").
+    s.mark_watched(p, &sh, true).unwrap();
+    assert!(s.details(p, &sh).unwrap().unwrap().watched);
+    assert!(s.card(p, &sh).unwrap().unwrap().watched);
+    assert!(s.jellyfin_wall(p, Kind::Show, WallSort::Title).unwrap()[0].watched);
+    assert!(s.episodes(p, &sh, 1).unwrap().iter().all(|e| e.watched));
+    assert!(
+        s.continue_watching(p).unwrap().is_empty(),
+        "nothing left to continue"
+    );
+    // Show unwatched: the show's history is gone.
+    s.mark_watched(p, &sh, false).unwrap();
+    let d = s.details(p, &sh).unwrap().unwrap();
+    assert!(!d.watched);
+    assert_eq!(d.play_label, "Play S1 · E1");
+    assert!(s.episodes(p, &sh, 2).unwrap().iter().all(|e| !e.watched));
+    assert!(s.continue_watching(p).unwrap().is_empty());
+    // Episode unwatched without a real position forgets it.
+    s.mark_watched(p, &ep("a2"), true).unwrap();
+    s.mark_watched(p, &ep("a2"), false).unwrap();
+    assert!(!s.episodes(p, &sh, 1).unwrap()[1].watched);
+}
+
+#[test]
+fn profiles_do_not_share_watch_state_or_my_list() {
+    let mut s = store();
+    let (show, eps) = severance(&[("E1", 1, 1), ("E2", 1, 2)]);
+    s.replace_jellyfin_library(&[jf_movie("M", "Heat", 0, false, 0), show], &eps)
+        .unwrap();
+    let home = ProfileId::DEFAULT;
+    let kids = s.create_profile("Kids", 3).unwrap().id;
+    let tm = ItemRef::trex(Kind::Movie, "3");
+    let jm = ItemRef::jf(Kind::Movie, "M");
+    s.record_progress(home, &tm, 600, 6000).unwrap();
+    s.record_progress(home, &jm, 600, 6000).unwrap();
+    s.record_progress(home, &ItemRef::trex(Kind::Episode, "101"), 300, 3000)
+        .unwrap();
+    s.mark_watched(home, &ItemRef::jf(Kind::Episode, "E1"), true)
+        .unwrap();
+    s.toggle_my_list(home, &tm).unwrap();
+    assert_eq!(s.continue_watching(home).unwrap().len(), 4);
+    assert!(s.continue_watching(kids).unwrap().is_empty());
+    assert!(s.my_list(kids).unwrap().is_empty());
+    assert!(!s.in_my_list(kids, &tm).unwrap());
+    assert!(!s.details(kids, &tm).unwrap().unwrap().in_my_list);
+    assert_eq!(s.details(kids, &tm).unwrap().unwrap().play_label, "Play");
+    assert_eq!(s.details(kids, &jm).unwrap().unwrap().play_label, "Play");
+    assert_eq!(
+        s.details(kids, &ItemRef::trex(Kind::Show, "10"))
+            .unwrap()
+            .unwrap()
+            .play_label,
+        "Play S1 · E1"
+    );
+    assert_eq!(
+        s.details(kids, &ItemRef::jf(Kind::Show, "S"))
+            .unwrap()
+            .unwrap()
+            .play_label,
+        "Play S1 · E1"
+    );
+    let mut q = TrexQuery::new(Kind::Movie);
+    q.text = "reloaded".into();
+    assert!(s.trex_search(home, &q).unwrap().items[0].progress > 0.0);
+    assert_eq!(s.trex_search(kids, &q).unwrap().items[0].progress, 0.0);
+    assert_eq!(
+        s.play_target(kids, &ItemRef::trex(Kind::Show, "10"))
+            .unwrap()
+            .unwrap()
+            .resume_secs,
+        0
+    );
+    let kh = s.home(kids).unwrap();
+    assert!(kh
+        .rows
+        .iter()
+        .all(|r| r.id != "my_list" && r.id != "continue"));
+    // Kids' own writes stay theirs; marking the same item doesn't touch Home's record.
+    s.toggle_my_list(kids, &jm).unwrap();
+    s.mark_watched(kids, &tm, true).unwrap();
+    // Trex keeps the latest episode per show, but only within a profile.
+    s.record_progress(kids, &ItemRef::trex(Kind::Episode, "102"), 300, 3000)
+        .unwrap();
+    let dark = ItemRef::trex(Kind::Show, "10");
+    assert_eq!(
+        s.details(home, &dark).unwrap().unwrap().play_label,
+        "Resume S1 · E1"
+    );
+    assert_eq!(
+        s.details(kids, &dark).unwrap().unwrap().play_label,
+        "Resume S1 · E2"
+    );
+    s.mark_watched(kids, &ItemRef::trex(Kind::Episode, "201"), true)
+        .unwrap();
+    assert_eq!(
+        s.details(home, &dark).unwrap().unwrap().play_label,
+        "Resume S1 · E1"
+    );
+    assert_eq!(s.my_list(kids).unwrap()[0].item, jm);
+    assert_eq!(s.my_list(home).unwrap()[0].item, tm);
+    assert!(!s.details(home, &tm).unwrap().unwrap().watched);
+    // Deleting Kids leaves Home alone.
+    s.delete_profile(kids).unwrap();
+    assert_eq!(s.continue_watching(home).unwrap().len(), 4);
+    assert_eq!(s.my_list(home).unwrap().len(), 1);
+}
+
+#[test]
+fn mark_finished_ignores_the_threshold() {
+    let mut s = store();
+    let (show, eps) = severance(&[("E1", 1, 1), ("E2", 1, 2)]);
+    s.replace_jellyfin_library(&[show], &eps).unwrap();
+    let p = ProfileId::DEFAULT;
+    // Trex: 50 % through S1E1, autoplay moves on.
+    let t1 = ItemRef::trex(Kind::Episode, "101");
+    s.record_progress(p, &t1, 1500, 3000).unwrap();
+    s.mark_finished(p, &t1).unwrap();
+    let cw = s.continue_watching(p).unwrap();
+    assert_eq!(
+        (cw[0].title.as_str(), cw[0].sub.as_str()),
+        ("Dark", "S1 · E2")
+    );
+    // Jellyfin, never recorded before.
+    s.mark_finished(p, &ItemRef::jf(Kind::Episode, "E1"))
+        .unwrap();
+    let sh = ItemRef::jf(Kind::Show, "S");
+    assert!(s.episodes(p, &sh, 1).unwrap()[0].watched);
+    assert_eq!(
+        s.details(p, &sh).unwrap().unwrap().play_label,
+        "Play S1 · E2"
+    );
+    // Movies too; shows are ignored.
+    let m = ItemRef::trex(Kind::Movie, "1");
+    s.record_progress(p, &m, 600, 6000).unwrap();
+    s.mark_finished(p, &m).unwrap();
+    assert!(s.details(p, &m).unwrap().unwrap().watched);
+    s.mark_finished(p, &ItemRef::trex(Kind::Show, "11"))
+        .unwrap();
+}
+
+#[test]
+fn next_episode_for_both_sources() {
+    let mut s = store();
+    let (show, mut eps) = severance(&[("x0", 0, 1), ("a1", 1, 1), ("a2", 1, 2), ("b1", 2, 1)]);
+    eps[1].thumb = "http://jf/Items/a1/Images/Primary".into();
+    eps[2].thumb = "http://jf/Items/a2/Images/Primary".into();
+    let mut show = show;
+    show.backdrop = "http://jf/Items/S/Images/Backdrop".into();
+    s.replace_jellyfin_library(&[show, jf_movie("M", "Heat", 0, false, 0)], &eps)
+        .unwrap();
+    let next = |s: &Store, r: ItemRef| s.next_episode(&r).unwrap();
+    let n = next(&s, ItemRef::jf(Kind::Episode, "a1")).unwrap();
+    assert_eq!(
+        n,
+        NextEpisode {
+            item: ItemRef::jf(Kind::Episode, "a2"),
+            show_title: "Severance".into(),
+            season: 1,
+            episode: 2,
+            title: "Episode 2".into(),
+            thumb: Some("http://jf/Items/a2/Images/Primary".into()),
+        }
+    );
+    // season rollover; the thumb falls back to the show's backdrop
+    let n = next(&s, ItemRef::jf(Kind::Episode, "a2")).unwrap();
+    assert_eq!((n.item.id.as_str(), n.season, n.episode), ("b1", 2, 1));
+    assert_eq!(
+        n.thumb.as_deref(),
+        Some("http://jf/Items/S/Images/Backdrop")
+    );
+    assert!(
+        next(&s, ItemRef::jf(Kind::Episode, "b1")).is_none(),
+        "last episode"
+    );
+    assert!(next(&s, ItemRef::jf(Kind::Show, "S")).is_none());
+    assert!(next(&s, ItemRef::jf(Kind::Movie, "M")).is_none());
+    assert!(next(&s, ItemRef::jf(Kind::Episode, "nope")).is_none());
+    // Trex: 101 (S1E1) → 102 (S1E2) → 201 (S2E1) → end
+    let n = next(&s, ItemRef::trex(Kind::Episode, "101")).unwrap();
+    assert_eq!(
+        (
+            n.item,
+            n.show_title.as_str(),
+            n.season,
+            n.episode,
+            n.title.as_str()
+        ),
+        (ItemRef::trex(Kind::Episode, "102"), "Dark", 1, 2, "Ep 2")
+    );
+    assert!(
+        n.thumb.as_deref().unwrap().contains("/t/p/w780/bd.jpg"),
+        "{:?}",
+        n.thumb
+    );
+    let n = next(&s, ItemRef::trex(Kind::Episode, "102")).unwrap();
+    assert_eq!((n.item.id.as_str(), n.season, n.episode), ("201", 2, 1));
+    assert!(next(&s, ItemRef::trex(Kind::Episode, "201")).is_none());
+    assert!(next(&s, ItemRef::trex(Kind::Movie, "1")).is_none());
 }
 
 #[test]
 fn my_list_toggles_and_survives_catalogue_loss() {
     let mut s = store();
     let m = ItemRef::trex(Kind::Movie, "3");
-    assert!(s.toggle_my_list(&m).unwrap());
-    assert!(s.details(&m).unwrap().unwrap().in_my_list);
+    assert!(s.toggle_my_list(ProfileId::DEFAULT, &m).unwrap());
+    assert!(
+        s.details(ProfileId::DEFAULT, &m)
+            .unwrap()
+            .unwrap()
+            .in_my_list
+    );
     s.replace_trex_catalogue(&TrexCatalogue {
         movies: vec![movie(7, "Other", 2000, None, 1, 0, &[])],
         ..Default::default()
     })
     .unwrap();
-    let list = s.my_list().unwrap();
+    let list = s.my_list(ProfileId::DEFAULT).unwrap();
     assert_eq!(
         list[0].title, "Matrix Reloaded",
         "saved copy when the catalogue drops it"
     );
-    assert!(!s.toggle_my_list(&m).unwrap());
-    assert!(s.my_list().unwrap().is_empty());
+    assert!(!s.toggle_my_list(ProfileId::DEFAULT, &m).unwrap());
+    assert!(s.my_list(ProfileId::DEFAULT).unwrap().is_empty());
 }
 
 #[test]
@@ -408,10 +701,16 @@ fn home_rows_follow_the_kodi_order() {
     .unwrap();
     s.set_home_row("because", &[ItemRef::trex(Kind::Movie, "3")])
         .unwrap(); // a row left by an older build: never shown
-    s.record_progress(&ItemRef::trex(Kind::Movie, "1"), 600, 6000)
+    s.record_progress(
+        ProfileId::DEFAULT,
+        &ItemRef::trex(Kind::Movie, "1"),
+        600,
+        6000,
+    )
+    .unwrap();
+    s.toggle_my_list(ProfileId::DEFAULT, &ItemRef::trex(Kind::Movie, "4"))
         .unwrap();
-    s.toggle_my_list(&ItemRef::trex(Kind::Movie, "4")).unwrap();
-    let home = s.home().unwrap();
+    let home = s.home(ProfileId::DEFAULT).unwrap();
     assert_eq!(home.spotlight.len(), 2);
     assert_eq!(home.spotlight[1].meta, "2020 · 2 seasons");
     let rows: Vec<(&str, &str, usize)> = home
@@ -481,10 +780,15 @@ fn live_tv_groups_favourites_and_picons() {
 #[test]
 fn play_targets() {
     let mut s = store();
-    s.record_progress(&ItemRef::trex(Kind::Episode, "101"), 100, 3000)
-        .unwrap();
+    s.record_progress(
+        ProfileId::DEFAULT,
+        &ItemRef::trex(Kind::Episode, "101"),
+        100,
+        3000,
+    )
+    .unwrap();
     let t = s
-        .play_target(&ItemRef::trex(Kind::Show, "10"))
+        .play_target(ProfileId::DEFAULT, &ItemRef::trex(Kind::Show, "10"))
         .unwrap()
         .unwrap();
     assert_eq!(
