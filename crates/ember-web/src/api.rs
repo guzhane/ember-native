@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ember_data::clients::bazarr::find_subtitles_via_bazarr;
@@ -24,6 +24,7 @@ use crate::art::serve_art;
 use crate::dto::*;
 use crate::sample::{self, SampleState};
 use crate::state::AppState;
+use crate::stream::play_audio_codecs;
 use crate::system;
 
 fn json_err(status: StatusCode, msg: &str) -> Response {
@@ -1057,6 +1058,7 @@ pub async fn play(
     State(state): State<Arc<AppState>>,
     ActiveProfile(profile): ActiveProfile,
     Path((source_str, kind_str, id)): Path<(String, String, String)>,
+    uri: Uri,
 ) -> Response {
     let play_session_id = state.next_play_session_id();
     if state.sample {
@@ -1167,11 +1169,15 @@ pub async fn play(
     let (url, fallback_url, subtitles) = match target.item.source {
         dm::Source::Jellyfin => {
             let subs = fetch_jf_subtitles(&state, &target.item.id).await;
-            (
-                format!("/stream/jf/{}", target.item.id),
-                Some(format!("/stream/jf/{}/hls", target.item.id)),
-                subs,
-            )
+            let hls = match play_audio_codecs(&uri) {
+                Some(codecs) => format!(
+                    "/stream/jf/{}/hls?audio={}",
+                    target.item.id,
+                    codecs.join(",")
+                ),
+                None => format!("/stream/jf/{}/hls", target.item.id),
+            };
+            (format!("/stream/jf/{}", target.item.id), Some(hls), subs)
         }
         dm::Source::Trex => (
             format!(

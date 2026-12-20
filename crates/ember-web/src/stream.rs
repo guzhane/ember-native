@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use ember_data::clients::xtream::StreamKind;
 use ember_data::model::{ItemRef, Kind, ProfileId};
@@ -23,6 +23,64 @@ const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Deserialize)]
 pub struct HlsSegQuery {
     pub p: String,
+}
+
+/// Audio codecs a client may name in `audio=` (anything else is dropped).
+const AUDIO_CODEC_WHITELIST: &[&str] =
+    &["aac", "ac3", "eac3", "mp3", "opus", "flac", "dts", "truehd"];
+
+/// The subset of audio codecs Jellyfin's HLS transcoder can output.
+const JF_HLS_AUDIO: &[&str] = &["aac", "ac3", "eac3", "mp3", "opus"];
+
+/// The `audio` parameter of a request URI, parsed separately so it coexists with other
+/// query parameters (`profile`). Absent or unparsable → `None`.
+#[derive(Deserialize)]
+struct AudioParam {
+    #[serde(default)]
+    audio: Option<String>,
+}
+
+fn audio_raw(uri: &Uri) -> Option<String> {
+    Query::<AudioParam>::try_from_uri(uri).ok()?.0.audio
+}
+
+/// Normalises a client's `audio=` csv: split on ',', trim, lowercase, keep only whitelisted
+/// tokens, dedupe, keep order. Output tokens are static whitelist strings, never raw input.
+pub fn normalise_audio_codecs(raw: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for tok in raw.split(',') {
+        let tok = tok.trim().to_ascii_lowercase();
+        if let Some(&codec) = AUDIO_CODEC_WHITELIST.iter().find(|&&c| c == tok) {
+            if !out.contains(&codec) {
+                out.push(codec);
+            }
+        }
+    }
+    out
+}
+
+/// The valid `audio=` codecs a play request names, or `None` when the parameter is absent
+/// or no valid codec remains (then the fallback is exactly what it was before).
+pub fn play_audio_codecs(uri: &Uri) -> Option<Vec<&'static str>> {
+    let codecs = normalise_audio_codecs(&audio_raw(uri)?);
+    (!codecs.is_empty()).then_some(codecs)
+}
+
+/// The Jellyfin `AudioCodec` value for `jf_hls`: today's list when `audio` is absent, else the
+/// requested codecs that Jellyfin HLS can output (order kept), or `aac` if none are left.
+pub fn jf_hls_audio_codec(uri: &Uri) -> String {
+    let Some(raw) = audio_raw(uri) else {
+        return "aac,ac3,eac3".into();
+    };
+    let codecs: Vec<&str> = normalise_audio_codecs(&raw)
+        .into_iter()
+        .filter(|c| JF_HLS_AUDIO.contains(c))
+        .collect();
+    if codecs.is_empty() {
+        "aac".into()
+    } else {
+        codecs.join(",")
+    }
 }
 
 fn is_safe_id(s: &str) -> bool {
@@ -272,6 +330,7 @@ pub async fn jf_direct(
 pub async fn jf_hls(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> Response {
     if !is_safe_id(&id) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -279,8 +338,10 @@ pub async fn jf_hls(
     let Some(jf) = &state.jellyfin else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // `audio` is built only from whitelisted static codec names, never from raw input.
+    let audio = jf_hls_audio_codec(&uri);
     let url = format!(
-        "{}/Videos/{id}/master.m3u8?MediaSourceId={id}&VideoCodec=h264,hevc&AudioCodec=aac,ac3,eac3&MaxAudioChannels=6&TranscodingMaxAudioChannels=6&SegmentContainer=ts",
+        "{}/Videos/{id}/master.m3u8?MediaSourceId={id}&VideoCodec=h264,hevc&AudioCodec={audio}&MaxAudioChannels=6&TranscodingMaxAudioChannels=6&SegmentContainer=ts",
         jf.base()
     );
     let resp = match state
@@ -620,5 +681,35 @@ main.m3u8?MediaSourceId=abc&api_key=SECRET123
         assert!(!out.contains("SECRET123"), "token leaked: {out}");
         assert!(out.contains("/stream/jf/abc/hls-seg?p="), "{out}");
         assert!(out.contains("URI=\"/stream/jf/abc/hls-seg?p="), "{out}");
+    }
+
+    #[test]
+    fn audio_normaliser_keeps_whitelist_in_order_deduped() {
+        assert_eq!(normalise_audio_codecs("aac,ac3"), vec!["aac", "ac3"]);
+        assert_eq!(normalise_audio_codecs(" AAC , eac3 ,aac,"), vec!["aac", "eac3"]);
+        assert_eq!(normalise_audio_codecs("aac,../x,EAC3"), vec!["aac", "eac3"]);
+        assert_eq!(
+            normalise_audio_codecs("dts,truehd,flac"),
+            vec!["dts", "truehd", "flac"]
+        );
+        assert_eq!(normalise_audio_codecs("vorbis,,;drop table"), Vec::<&str>::new());
+        assert_eq!(normalise_audio_codecs(""), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn jf_hls_audio_codec_selection() {
+        let uri = |q: &str| format!("/stream/jf/x/hls{q}").parse::<Uri>().unwrap();
+        assert_eq!(jf_hls_audio_codec(&uri("")), "aac,ac3,eac3");
+        assert_eq!(jf_hls_audio_codec(&uri("?audio=aac,ac3")), "aac,ac3");
+        assert_eq!(jf_hls_audio_codec(&uri("?audio=eac3,aac,eac3")), "eac3,aac");
+        assert_eq!(jf_hls_audio_codec(&uri("?audio=dts,truehd")), "aac");
+        assert_eq!(jf_hls_audio_codec(&uri("?audio=../x")), "aac");
+        assert_eq!(jf_hls_audio_codec(&uri("?p=1&audio=mp3")), "mp3");
+        assert_eq!(play_audio_codecs(&uri("")), None);
+        assert_eq!(play_audio_codecs(&uri("?audio=bogus")), None);
+        assert_eq!(
+            play_audio_codecs(&uri("?audio=aac,EAC3")),
+            Some(vec!["aac", "eac3"])
+        );
     }
 }
