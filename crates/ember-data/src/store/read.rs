@@ -1810,6 +1810,120 @@ impl Store {
             .is_some())
     }
 
+    /// All canonical and ref keys (`tmdb:`, `imdb:`, `m:`, `ref:`) of titles watched by `profile`.
+    ///
+    /// Includes finished movies and any show with a finished or in-progress episode (or finished
+    /// show) in `watch_history` for `profile`. For [`ProfileId::DEFAULT`], also unions played
+    /// `jellyfin_items` and cached Trakt watched sets (`watched:movie`, `watched:show`).
+    pub fn profile_watched_keys(&self, profile: ProfileId) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        {
+            let mut st = self.conn.prepare_cached(
+                "SELECT source, kind, id, series_id FROM watch_history
+                 WHERE profile = ?1
+                   AND (
+                     (kind = 'movie' AND finished != 0)
+                     OR (kind = 'episode' AND (finished != 0 OR pos > 0))
+                     OR (kind = 'show' AND finished != 0)
+                   )",
+            )?;
+            let rows = st
+                .query_map([profile.0], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (source, kind, id, series_id) in rows {
+                let Some(src) = Source::parse(&source) else {
+                    continue;
+                };
+                let target = match kind.as_str() {
+                    "movie" => Some(ItemRef::new(src, Kind::Movie, id)),
+                    "show" => Some(ItemRef::new(src, Kind::Show, id)),
+                    "episode" => {
+                        let sid = if !series_id.is_empty() {
+                            series_id
+                        } else {
+                            match src {
+                                Source::Jellyfin => self
+                                    .jf_episode(&id)?
+                                    .map(|e| e.series_id)
+                                    .unwrap_or_default(),
+                                Source::Trex => self
+                                    .trex_episode(&id)?
+                                    .map(|e| e.series_id.to_string())
+                                    .unwrap_or_default(),
+                            }
+                        };
+                        if sid.is_empty() {
+                            out.insert(format!("ref:{}:episode:{id}", src.as_str()));
+                            None
+                        } else {
+                            Some(ItemRef::new(src, Kind::Show, sid))
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(item) = target {
+                    let (_, keys) = crate::discover::item_keys(self, &item);
+                    out.extend(keys);
+                }
+            }
+        }
+
+        if profile == ProfileId::DEFAULT {
+            let mut st = self.conn.prepare_cached(
+                "SELECT id, kind, tmdb, imdb, mkey, year, title FROM jellyfin_items WHERE played != 0",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<i32>>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, kind_s, tmdb, imdb, mkey, year, title) in rows {
+                let Some(kind) = Kind::parse(&kind_s) else {
+                    continue;
+                };
+                let mk = if mkey.is_empty() && !title.is_empty() {
+                    crate::text::match_key(&title)
+                } else {
+                    mkey
+                };
+                let item = ItemRef::jf(kind, id);
+                let (_, keys) = crate::discover::keys_for_meta(
+                    &item,
+                    tmdb.as_deref(),
+                    imdb.as_deref(),
+                    &mk,
+                    year,
+                );
+                out.extend(keys);
+            }
+
+            for cache_key in ["watched:movie", "watched:show"] {
+                if let Some((_, data)) = self.trakt_get(cache_key)? {
+                    if let Ok(cached) = serde_json::from_str::<HashSet<String>>(&data) {
+                        out.extend(cached);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Metadata needed to look up a Jellyfin movie or episode in Bazarr.
     pub fn bazarr_target(&self, item: &ItemRef) -> Result<Option<BazarrTarget>> {
         if item.source != Source::Jellyfin {
