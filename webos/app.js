@@ -2461,14 +2461,19 @@
       settingsEnterLevel('info', 0);
       refreshSettingsSystemInfo();
     } else if (id === 'exit') {
-      if (window.EmberPlatform && typeof window.EmberPlatform.exit === 'function') {
-        window.EmberPlatform.exit();
-      } else if (window.webOSSystem && typeof window.webOSSystem.platformBack === 'function') {
-        window.webOSSystem.platformBack();
-      } else {
-        window.close();
-        closeSettings();
-      }
+      exitApp();
+    }
+  }
+
+  /* Leave Ember: Android finishes the activity, webOS returns to the launcher (platformBack). */
+  function exitApp() {
+    if (window.EmberPlatform && typeof window.EmberPlatform.exit === 'function') {
+      window.EmberPlatform.exit();
+    } else if (window.webOSSystem && typeof window.webOSSystem.platformBack === 'function') {
+      window.webOSSystem.platformBack();
+    } else {
+      window.close();
+      if (state.layer === 'settings') closeSettings();
     }
   }
 
@@ -4402,7 +4407,13 @@
     } else if (action === 'right') {
       state.navIndex = Math.min(4, state.navIndex + 1);
       updateFocus();
-    } else if (action === 'down' || action === 'back') {
+    } else if (action === 'back' && state.page === 'home') {
+      /* Top of Home: Back leaves Ember (TV convention). */
+      exitApp();
+    } else if (action === 'back') {
+      /* Top of another section: Back goes Home. */
+      switchPage('home', false);
+    } else if (action === 'down') {
       state.layer = 'page';
       updateFocus();
       if (state.page === 'home') resetSpotTimer();
@@ -4420,6 +4431,7 @@
     var d = h.data;
     if (!d) {
       if (action === 'up') enterNav();
+      else if (action === 'back') exitApp();
       return;
     }
 
@@ -4435,6 +4447,8 @@
         resetSpotTimer();
       } else if (action === 'up') {
         enterNav();
+      } else if (action === 'back') {
+        exitApp();
       } else if (action === 'down') {
         if (d.rows.length > 0) {
           stopSpotTimer();
