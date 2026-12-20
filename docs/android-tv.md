@@ -164,6 +164,19 @@ Back never exits the app. To quit, use **Settings → Exit**, which calls `Ember
 - When a format is not advertised, the app cannot send it as passthrough; check the TV's audio
   output settings and the receiver's HDMI setup.
 
+### A movie says "Unable to play stream" (audio codec)
+- On the first play request the app works out which audio codecs it can play: a decoder exists
+  on the device, or the HDMI route accepts the bitstream (AC3/EAC3/DTS/TrueHD passthrough).
+  Tokens: `aac`, `ac3`, `eac3`, `dts`, `truehd`, `mp3`, `opus`, `flac`. The result is cached and
+  logged once: `adb logcat -s EmberTV` shows `audioCodecs: [...]` with the reason for each codec.
+- The page sends the list with every play request (`/api/play/...?audio=aac,ac3`). For Jellyfin,
+  `ember-web` then asks for an HLS fallback that transcodes only the audio, so for example a
+  Dolby Digital Plus (E-AC3) movie on a Chromecast with Google TV (HD) without a Dolby-capable
+  sink plays with AAC/AC3 audio after the direct stream is rejected.
+- Trex and Xtream (IPTV) items have no transcode, so a stream whose only audio the device can't
+  play still fails. Playback errors are logged with `Log.w` under `EmberTV`, including the
+  unsupported track's MIME type and support level.
+
 ### WebView is too old or the page does not load
 - The app uses the system WebView. Update **Android System WebView** (and Chrome, if it is
   installed) from the Play Store before reporting problems.
@@ -173,10 +186,23 @@ Back never exits the app. To quit, use **Settings → Exit**, which calls `Ember
   which Android keycodes are forwarded. Keys not in the table are left to the WebView.
 
 ### Debugging
-- Native and page logs: `adb logcat -s EmberWeb`.
+- Native and page logs: `adb logcat -s EmberTV EmberWeb`.
 - Page inspector (debug builds only): build with `--debug`, open Chrome on your computer, go to
   `chrome://inspect/#devices` and inspect the **Ember** WebView. WebView debugging is disabled in
   release builds (`setWebContentsDebuggingEnabled(BuildConfig.DEBUG)`).
+
+## UI sounds
+
+The app plays the same Felt tap sounds as the Pi (`webos/assets/sounds/*.wav`, copied from
+`assets/sounds/`): `cursor` when the focus moves, `click` on OK, `back` on Back, `out` when an
+overlay closes without Back (Home key, Menu key, clicking outside a dialog), and `notify` for a
+toast. They are silent while the player is open (video, OSD and Up-next keys), like the Pi.
+
+On Android the page calls `EmberAndroid.sound(name)`, which plays the sample through a low-latency
+`SoundPool` (sonification usage). `webos/assets/sounds/` holds copies of `assets/sounds/` with the
+Pi's ×3.5 mix gain baked in (SoundPool cannot amplify), so they play at the Pi's level. On webOS and
+in LAN browsers the page plays the same files through Web Audio at unity gain; when Web Audio is not
+available, there are no sounds.
 
 ## Shared frontend
 

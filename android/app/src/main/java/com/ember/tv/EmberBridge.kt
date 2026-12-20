@@ -9,10 +9,15 @@ import java.util.Locale
 /**
  * `window.EmberAndroid` — the JS -> native half of the frozen bridge contract.
  *
- * `@JavascriptInterface` methods run on a WebView binder thread. Everything except [info] is
- * validated here and then posted to the main looper; nothing here touches the player directly.
+ * `@JavascriptInterface` methods run on a WebView binder thread. Everything except [info],
+ * [audioCodecs] and [sound] is validated here and then posted to the main looper; nothing here
+ * touches the player directly.
  */
-class EmberBridge(private val host: Host) {
+class EmberBridge(
+    private val host: Host,
+    private val codecs: AudioCodecs,
+    private val sounds: UiSounds?,
+) {
 
     /** Implemented by the activity; always invoked on the main thread. */
     interface Host {
@@ -78,6 +83,22 @@ class EmberBridge(private val host: Host) {
             .put("platform", "android-tv")
             .put("version", BuildConfig.VERSION_NAME)
             .toString()
+
+    /** Synchronous JSON array of playable audio codec tokens; cached, must not touch the player. */
+    @JavascriptInterface
+    fun audioCodecs(): String =
+        try {
+            codecs.json
+        } catch (e: RuntimeException) {
+            "[]"
+        }
+
+    /** UI tap sound (cursor|click|back|out|notify); unknown names ignored; never blocks. */
+    @JavascriptInterface
+    fun sound(name: String?) {
+        if (detached) return
+        sounds?.play(name)
+    }
 
     private fun isHttpUrl(url: String): Boolean {
         val colon = url.indexOf(':')

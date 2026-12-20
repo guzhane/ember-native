@@ -537,3 +537,39 @@ test('hoststop → window pagehide', () => {
   env.emit({ type: 'hoststop' });
   assert.equal(hits, 1);
 });
+
+test('audioCodecs(): JSON array from the bridge → comma-separated tokens', () => {
+  const env = makeEnv();
+  env.ctx.EmberAndroid.audioCodecs = () => '["aac","ac3","eac3"]';
+  assert.equal(env.P.audioCodecs(), 'aac,ac3,eac3');
+});
+
+test('audioCodecs(): empty array, garbage, non-array, non-string tokens', () => {
+  const env = makeEnv();
+  env.ctx.EmberAndroid.audioCodecs = () => '[]';
+  assert.equal(env.P.audioCodecs(), '');
+  env.ctx.EmberAndroid.audioCodecs = () => 'not json';
+  assert.equal(env.P.audioCodecs(), '');
+  env.ctx.EmberAndroid.audioCodecs = () => '{"aac":true}';
+  assert.equal(env.P.audioCodecs(), '');
+  env.ctx.EmberAndroid.audioCodecs = () => '["aac",3,null,"Bad Token","mp3"]';
+  assert.equal(env.P.audioCodecs(), 'aac,mp3');
+  env.ctx.EmberAndroid.audioCodecs = () => { throw new Error('bridge gone'); };
+  assert.equal(env.P.audioCodecs(), '');
+});
+
+test('audioCodecs(): missing bridge method → empty string', () => {
+  const env = makeEnv();
+  assert.equal(typeof env.ctx.EmberAndroid.audioCodecs, 'undefined');
+  assert.equal(env.P.audioCodecs(), '');
+});
+
+test('sound(name) forwards to the bridge; missing method is a no-op', () => {
+  const env = makeEnv();
+  env.P.sound('click'); // no bridge.sound yet: must not throw
+  env.ctx.EmberAndroid.sound = (...args) => { env.calls.push(['sound', ...args]); };
+  env.P.sound('cursor');
+  env.P.sound('back');
+  assert.deepEqual(JSON.parse(JSON.stringify(env.calls.filter((c) => c[0] === 'sound'))),
+    [['sound', 'cursor'], ['sound', 'back']]);
+});

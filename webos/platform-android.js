@@ -570,12 +570,33 @@
     if (activeVideo) activeVideo._onNative(evt);
   }
 
+  /* Comma-separated audio codec tokens the device can play ('' when unknown). */
+  function audioCodecs() {
+    var raw = callBridge('audioCodecs');
+    if (typeof raw !== 'string' || !raw) return '';
+    var list;
+    try {
+      list = JSON.parse(raw);
+    } catch (e) {
+      return '';
+    }
+    if (!list || Object.prototype.toString.call(list) !== '[object Array]') return '';
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i];
+      if (typeof t === 'string' && /^[a-z0-9]+$/.test(t)) out.push(t);
+    }
+    return out.join(',');
+  }
+
   window.EmberPlatform = {
     isAndroid: true,
     createVideo: createVideo,
     _onNative: onNative,
     dispatchKey: dispatchKey,
     exit: function () { callBridge('exit'); },
+    audioCodecs: audioCodecs,
+    sound: function (name) { callBridge('sound', String(name)); },
     _parseVtt: parseVtt
   };
 

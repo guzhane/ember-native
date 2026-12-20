@@ -37,6 +37,7 @@ class MainActivity : Activity(), EmberBridge.Host {
     private var webView: WebView? = null
     private var playerView: PlayerView? = null
     private var bridge: EmberBridge? = null
+    private var sounds: UiSounds? = null
 
     override var player: NativePlayer? = null
         private set
@@ -61,6 +62,13 @@ class MainActivity : Activity(), EmberBridge.Host {
             onPlayingChanged = { playing -> playerView?.keepScreenOn = playing },
         )
         player = nativePlayer
+
+        sounds = try {
+            UiSounds(this)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "UI sounds unavailable: $e")
+            null
+        }
 
         val pv = PlayerView(this).apply {
             useController = false
@@ -136,7 +144,7 @@ class MainActivity : Activity(), EmberBridge.Host {
             }
         }
 
-        val b = EmberBridge(this)
+        val b = EmberBridge(this, audioCodecs(this), sounds)
         bridge = b
         // Must be registered before loadUrl so it exists when platform-android.js runs.
         wv.addJavascriptInterface(b, BRIDGE_NAME)
@@ -275,6 +283,8 @@ class MainActivity : Activity(), EmberBridge.Host {
         }
         webView = null
         bridge = null
+        sounds?.release()
+        sounds = null
         super.onDestroy()
     }
 
@@ -309,6 +319,15 @@ class MainActivity : Activity(), EmberBridge.Host {
 
         /** Survives recreate() so a renderer crash loop finishes instead of spinning. */
         private var lastRendererGoneAt = 0L
+
+        /** Process-wide: the device's codecs do not change with the activity. */
+        @Volatile
+        private var codecs: AudioCodecs? = null
+
+        private fun audioCodecs(activity: Activity): AudioCodecs =
+            codecs ?: synchronized(this) {
+                codecs ?: AudioCodecs(activity.applicationContext).also { codecs = it }
+            }
 
         /** Android KeyEvent -> webOS keyCode understood by app.js mapKeyAction(). */
         fun mapKey(keyCode: Int): Int? = when (keyCode) {

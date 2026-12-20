@@ -5,8 +5,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.annotation.OptIn
-import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -79,13 +79,7 @@ class NativePlayer(
         exoPlayer = ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
-        exoPlayer.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(C.USAGE_MEDIA)
-                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                .build(),
-            /* handleAudioFocus = */ true,
-        )
+        exoPlayer.setAudioAttributes(AudioCodecs.PLAYER_AUDIO_ATTRIBUTES, /* handleAudioFocus = */ true)
         // Subtitles are external WebVTT rendered by the page; never let ExoPlayer auto-select
         // (default/forced) embedded text tracks into the PlayerView underneath the WebView.
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
@@ -253,6 +247,27 @@ class NativePlayer(
         emit(JSONObject().put("type", "tracks").put("audio", list))
     }
 
+    /** For logcat: every track of [type] with its mime, channels and support level. */
+    private fun describeTracks(tracks: Tracks, type: Int): String {
+        val parts = ArrayList<String>()
+        for (group in tracks.groups) {
+            if (group.type != type) continue
+            for (i in 0 until group.length) {
+                val f = group.getTrackFormat(i)
+                val support = when (group.getTrackSupport(i)) {
+                    C.FORMAT_HANDLED -> "handled"
+                    C.FORMAT_EXCEEDS_CAPABILITIES -> "exceeds_capabilities"
+                    C.FORMAT_UNSUPPORTED_DRM -> "unsupported_drm"
+                    C.FORMAT_UNSUPPORTED_SUBTYPE -> "unsupported_subtype"
+                    C.FORMAT_UNSUPPORTED_TYPE -> "unsupported_type"
+                    else -> "?"
+                }
+                parts.add("${f.sampleMimeType} codecs=${f.codecs} ch=${f.channelCount} $support")
+            }
+        }
+        return parts.joinToString("; ")
+    }
+
     private fun languageDisplayName(tag: String): String? {
         val name = Locale.forLanguageTag(tag).getDisplayName(Locale.getDefault())
         return name.takeIf { it.isNotBlank() && !it.equals(tag, ignoreCase = true) } ?: tag
@@ -312,7 +327,9 @@ class NativePlayer(
                 }
                 if (bad != null) {
                     unsupportedReported = true
-                    emit(JSONObject().put("type", "error").put("message", "Unsupported ${bad.second} format"))
+                    val message = "Unsupported ${bad.second} format"
+                    Log.w(TAG, "error: $message [${describeTracks(tracks, bad.first)}]")
+                    emit(JSONObject().put("type", "error").put("message", message))
                     silentStop()
                     return
                 }
@@ -324,12 +341,14 @@ class NativePlayer(
             if (!hasMedia || released) return
             val detail = error.message?.takeIf { it.isNotBlank() }
             val message = if (detail != null) "${error.errorCodeName}: $detail" else error.errorCodeName
+            Log.w(TAG, "error: $message", error)
             emit(JSONObject().put("type", "error").put("message", message))
             silentStop()
         }
     }
 
     companion object {
+        private const val TAG = "EmberTV"
         private const val TICK_MS = 250L
         private const val HTTP_CONNECT_TIMEOUT_MS = 15_000
         private const val HTTP_READ_TIMEOUT_MS = 30_000

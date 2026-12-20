@@ -2627,7 +2627,9 @@ html.ember-native-playing #player-root {
   background: transparent;
 }
 
-html.ember-native-playing #video-el {
+html.ember-native-playing #video-el,
+html.platform-android #video-el {
+  /* Never used on Android (ExoPlayer plays); hides the WebView's grey default poster. */
   display: none;
 }
 

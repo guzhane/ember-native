@@ -460,7 +460,81 @@
     }
   }
 
+  /* ========================================================================
+     UI SOUNDS (Felt taps, same WAVs as the Pi; muted while the player is up)
+     ======================================================================== */
+  var SOUND_NAMES = ['cursor', 'click', 'back', 'out', 'notify'];
+  /* webos/assets/sounds/ holds copies of assets/sounds/ with the Pi's x3.5 mix gain baked in
+     (Android's SoundPool cannot amplify), so Web Audio plays them at unity. */
+  var SOUND_GAIN = 1.0;
+  var sfx = { ctx: null, gain: null, buffers: {}, failed: false };
+
+  function sfxLoad(name) {
+    var xhr = new XMLHttpRequest();
+    try {
+      xhr.open('GET', 'assets/sounds/' + name + '.wav', true);
+      xhr.responseType = 'arraybuffer';
+    } catch (e) {
+      return;
+    }
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      /* status 0 with a body: webOS serves the app from file:// */
+      if (!xhr.response || !(xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300))) return;
+      try {
+        var maybe = sfx.ctx.decodeAudioData(xhr.response, function (buf) {
+          sfx.buffers[name] = buf;
+        }, function () {});
+        if (maybe && typeof maybe.then === 'function') maybe.then(null, function () {});
+      } catch (e2) {}
+    };
+    try { xhr.send(null); } catch (e3) {}
+  }
+
+  function sfxInit() {
+    if (sfx.ctx || sfx.failed) return !!sfx.ctx;
+    try {
+      var Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) { sfx.failed = true; return false; }
+      sfx.ctx = new Ctor();
+      sfx.gain = sfx.ctx.createGain();
+      sfx.gain.gain.value = SOUND_GAIN;
+      sfx.gain.connect(sfx.ctx.destination);
+    } catch (e) {
+      sfx.ctx = null;
+      sfx.failed = true;
+      return false;
+    }
+    for (var i = 0; i < SOUND_NAMES.length; i++) sfxLoad(SOUND_NAMES[i]);
+    return true;
+  }
+
+  function uiSound(name) {
+    if (state.layer === 'player') return;
+    var P = window.EmberPlatform;
+    if (P && typeof P.sound === 'function') {
+      try { P.sound(name); } catch (e) {}
+      return;
+    }
+    if (!sfxInit()) return;
+    try {
+      var ctx = sfx.ctx;
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        var r = ctx.resume();
+        if (r && typeof r.then === 'function') r.then(null, function () {});
+      }
+      var buf = sfx.buffers[name];
+      if (!buf) return;
+      var src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(sfx.gain);
+      if (src.start) src.start(0);
+      else if (src.noteOn) src.noteOn(0);
+    } catch (e2) {}
+  }
+
   function showToast(msg, inPlayer) {
+    if (!inPlayer) uiSound('notify');
     var target = inPlayer ? elPlayerToast : elToast;
     var other = inPlayer ? elToast : elPlayerToast;
     other.classList.add('is-hidden');
@@ -3133,6 +3207,12 @@
     elOsd.classList.add('is-hidden');
 
     var path = '/api/play/' + encodeURIComponent(item.source) + '/' + encodeURIComponent(item.kind) + '/' + encodeURIComponent(item.id);
+    /* Audio codecs the device can play: Jellyfin then transcodes only the audio it can't. */
+    var codecs = '';
+    if (window.EmberPlatform && typeof window.EmberPlatform.audioCodecs === 'function') {
+      try { codecs = String(window.EmberPlatform.audioCodecs() || ''); } catch (e) { codecs = ''; }
+    }
+    if (codecs) path += '?audio=' + encodeURIComponent(codecs);
     apiRequest('GET', path, null, 15000, function (err, data) {
       if (!p.active || !p.item || p.item.id !== item.id) return;
       if (err || !data || !data.url) {
@@ -5055,8 +5135,51 @@
     return null;
   }
 
+  /* What is focused, for the cursor sound: layer, page and the focused elements'
+     id / data-* attributes (not node identity: re-renders replace nodes). */
+  function focusSignature() {
+    var sig = state.layer + '|' + state.page;
+    if (state.page === 'home' && state.home.zone === 'spot') sig += '|spot' + state.home.spotIndex;
+    var els = document.querySelectorAll('.is-focused');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      sig += '|' + (el.id || el.tagName);
+      var attrs = el.attributes;
+      for (var j = 0; attrs && j < attrs.length; j++) {
+        if (attrs[j].name.indexOf('data-') === 0) sig += ' ' + attrs[j].name + '=' + attrs[j].value;
+      }
+    }
+    return sig;
+  }
+
+  var SOUND_OVERLAYS = { info: true, modal: true, settings: true };
+
+  /* UI sounds live here, around the dispatcher: OK → click and Back → back before the
+     key runs (it may start or leave playback); a direction key → cursor only when the
+     focus actually moved; any other key that closes an overlay → out. Silent while the
+     player owns the keys. */
   document.addEventListener('keydown', function (e) {
     var action = mapKeyAction(e);
+    var layerBefore = state.layer;
+    if (layerBefore === 'player' || !action) {
+      handleKeyAction(e, action);
+      return;
+    }
+    var isMove = action === 'up' || action === 'down' || action === 'left' || action === 'right' ||
+      action === 'ch_up' || action === 'ch_down';
+    var before = isMove ? focusSignature() : null;
+    if (action === 'ok') uiSound('click');
+    else if (action === 'back') uiSound('back');
+    handleKeyAction(e, action);
+    if (isMove) {
+      if (focusSignature() !== before) uiSound('cursor');
+    } else if (action !== 'ok' && action !== 'back' && SOUND_OVERLAYS[layerBefore] &&
+               state.layer !== layerBefore) {
+      uiSound('out');
+    }
+  });
+
+  function handleKeyAction(e, action) {
     if (action) {
       e.preventDefault();
       e.stopPropagation();
@@ -5113,7 +5236,7 @@
     } else if (state.page === 'live') {
       handleLiveKey(action);
     }
-  });
+  }
 
   /* ========================================================================
      MAGIC REMOTE POINTER SUPPORT (SINGLE-FOCUS SAFE)
@@ -5209,6 +5332,7 @@
         updateFocus();
         if (isClick) handleModalKey('ok');
       } else if (isClick && t === elModalOverlay) {
+        uiSound('out');
         closeModal();
       }
       return;
@@ -5221,6 +5345,7 @@
         updateFocus();
         if (isClick) executeSettingsItem(state.settings.idx);
       } else if (isClick && t === elSettingsOverlay) {
+        uiSound('out');
         closeSettings();
       }
       return;
