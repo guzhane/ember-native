@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ember_core::Key;
-use ember_data::clients::bazarr::{find_subtitles_via_bazarr, Bazarr, SubtitleFindOutcome};
+use ember_data::clients::bazarr::{
+    find_subtitles_via_bazarr_for, Bazarr, SubtitleFindOutcome,
+};
+use ember_data::model::SubtitleLang;
 use ember_data::clients::jellyfin::{Jellyfin, PlaybackReport};
 use ember_data::clients::mdblist::Mdblist;
 use ember_data::clients::opensubtitles::OpenSubtitles;
@@ -59,12 +62,13 @@ pub enum Msg {
     Shot(PathBuf),
     Quit,
     Data(Change),
-    /// A background Bazarr search finished: the URLs of the new subtitle tracks (Jellyfin
-    /// `Stream.srt`) and the one-line result for the OSD.
+    /// A background subtitle search finished: `(url, matches_profile_lang)` pairs for the
+    /// newly discovered tracks, plus the one-line result for the OSD.
     SubtitlesFound {
         item: ItemRef,
-        added_urls: Vec<String>,
+        added: Vec<(String, bool)>,
         notice: String,
+        auto: bool,
     },
 }
 
@@ -270,6 +274,8 @@ pub struct Shell {
     search_stale: bool,
     /// When the OSD's subtitle notice (a Bazarr result) clears.
     subtitle_notice_until: Option<Instant>,
+    /// True once the user manually picked a subtitle track (or Off) in the current session.
+    user_chose_subtitle: bool,
     /// Whose watch history and My List every store call reads and writes
     /// (`meta.active_profile`).
     active_profile: ProfileId,
@@ -320,6 +326,7 @@ fn profile_model(p: &ember_data::model::Profile) -> ProfileModel {
         color: p.color,
         has_pin: p.has_pin,
         autoplay: p.autoplay,
+        subtitle_lang: p.subtitle_lang.as_str().to_string(),
     }
 }
 
@@ -499,6 +506,7 @@ impl Shell {
             latency: Vec::new(),
             search_stale: true,
             subtitle_notice_until: None,
+            user_chose_subtitle: false,
             active_profile: ProfileId::DEFAULT,
             sample_store: None,
             up_next: None,
@@ -659,10 +667,11 @@ impl Shell {
                 Msg::Data(c) => p.dirty |= self.on_change(c, now),
                 Msg::SubtitlesFound {
                     item,
-                    added_urls,
+                    added,
                     notice,
+                    auto,
                 } => {
-                    self.subtitles_found(item, added_urls, notice, now);
+                    self.subtitles_found(item, added, notice, auto, now);
                     p.dirty = true;
                 }
             }
@@ -1290,10 +1299,13 @@ impl Shell {
             Command::TogglePause => self.with_player(|p| p.toggle_pause()),
             Command::SeekRelative(d) => self.with_player(|p| p.seek_relative(d)),
             Command::SetAudioTrack(id) => self.with_player(|p| p.set_aid(Some(id))),
-            Command::SetSubtitleTrack(id) => self.with_player(|p| p.set_sid(id)),
+            Command::SetSubtitleTrack(id) => {
+                self.user_chose_subtitle = true;
+                self.with_player(|p| p.set_sid(id));
+            }
             Command::Stop => self.stop_playback(now),
             Command::ZapChannel(item) => self.zap(item, now),
-            Command::FindSubtitles => self.find_subtitles(now),
+            Command::FindSubtitles => self.find_subtitles_inner(now, false),
             // Never logged with {cmd:?}: SubmitPin carries PINs.
             Command::SelectProfile(id) => self.select_profile(ProfileId(id), now),
             Command::SubmitPin {
@@ -1316,6 +1328,15 @@ impl Shell {
                 if let Some(st) = self.store_mut() {
                     if let Err(e) = st.set_profile_autoplay(ProfileId(id), on) {
                         eprintln!("ember: profile autoplay: {}", scrub(&e));
+                    }
+                }
+            }
+            Command::SetSubtitleLang { id, lang } => {
+                if let Some(parsed) = SubtitleLang::parse(&lang) {
+                    if let Some(st) = self.store_mut() {
+                        if let Err(e) = st.set_profile_subtitle_lang(ProfileId(id), parsed) {
+                            eprintln!("ember: profile subtitle lang: {}", scrub(&e));
+                        }
                     }
                 }
             }
@@ -1544,11 +1565,20 @@ impl Shell {
         }
     }
 
-    /// The OSD's "Find subtitles". A Jellyfin item asks Bazarr first; when Bazarr adds nothing
+    /// Active profile's default subtitle language (`En` if unavailable).
+    fn active_subtitle_lang(&self) -> SubtitleLang {
+        self.store()
+            .and_then(|st| st.profile(self.active_profile).ok().flatten())
+            .map(|p| p.subtitle_lang)
+            .unwrap_or_default()
+    }
+
+    /// The OSD's "Find subtitles" (when `auto == false`) or automatic playback-start search
+    /// (when `auto == true`). A Jellyfin item asks Bazarr first; when Bazarr adds nothing
     /// (or cannot be asked), OpenSubtitles is searched by IMDb ID (Trex items always use it).
     /// The search runs on a background thread; the result comes back as `Msg::SubtitlesFound`.
     /// Playback is never touched here.
-    fn find_subtitles(&mut self, now: Instant) {
+    fn find_subtitles_inner(&mut self, now: Instant, auto: bool) {
         let Some(ui_item) = self.session.as_ref().and_then(|s| match &s.what {
             What::Vod(item) => Some(item.clone()),
             _ => None,
@@ -1576,35 +1606,48 @@ impl Shell {
                 None
             }
         };
+        let preferred_lang = self.active_subtitle_lang();
         let (bazarr, jf, mdb) = (d.bazarr.clone(), d.jf.clone(), d.mdb.clone());
         let cfg = d.cfg.clone();
-        let languages = cfg.bazarr.languages.clone();
+        let mut languages = vec![preferred_lang.as_str().to_string()];
+        for l in &cfg.bazarr.languages {
+            let code = l.trim().to_ascii_lowercase();
+            if !code.is_empty() && !languages.contains(&code) {
+                languages.push(code);
+            }
+        }
 
         if bazarr_target.is_none() && sub_lookup.is_none() {
-            self.subtitle_notice_now("Item not found in library".into(), now);
+            if !auto {
+                self.subtitle_notice_now("Item not found in library".into(), now);
+            }
             return;
         }
         // Bazarr needs all three pieces; without them only OpenSubtitles can search.
         let via_bazarr = bazarr.is_some() && jf.is_some() && bazarr_target.is_some();
         if !via_bazarr && sub_lookup.is_none() {
-            self.subtitle_notice_now("Subtitle search is not configured".into(), now);
+            if !auto {
+                self.subtitle_notice_now("Subtitle search is not configured".into(), now);
+            }
             return;
         }
 
-        if let Some(o) = self.osd_mut() {
-            o.update(|st| {
-                st.finding_subtitles = true;
-                st.subtitle_notice = "Searching for subtitles…".into();
-            });
+        if !auto {
+            if let Some(o) = self.osd_mut() {
+                o.update(|st| {
+                    st.finding_subtitles = true;
+                    st.subtitle_notice = "Searching for subtitles…".into();
+                });
+            }
+            self.subtitle_notice_until = None;
         }
-        self.subtitle_notice_until = None;
 
         let worker_inbox = inbox.clone();
         let item = ui_item.clone();
         let spawned = std::thread::Builder::new()
             .name("ember-bazarr".into())
             .spawn(move || {
-                let (added_urls, notice) = match tokio::runtime::Builder::new_current_thread()
+                let (added, notice) = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
@@ -1612,12 +1655,25 @@ impl Shell {
                         // Step A: Bazarr, for a Jellyfin item it has a target for.
                         let mut bazarr_notice: Option<String> = None;
                         if let (Some(b), Some(j), Some(bt)) = (&bazarr, &jf, &bazarr_target) {
-                            match find_subtitles_via_bazarr(b, j, &data_ref.id, bt).await {
+                            match find_subtitles_via_bazarr_for(
+                                b,
+                                j,
+                                &data_ref.id,
+                                bt,
+                                Some(preferred_lang.as_str()),
+                            )
+                            .await
+                            {
                                 Ok(outcome) if !outcome.added.is_empty() => {
                                     let urls = outcome
                                         .added
                                         .iter()
-                                        .map(|s| j.subtitle_url(&data_ref.id, s.index, "srt"))
+                                        .map(|s| {
+                                            (
+                                                j.subtitle_url(&data_ref.id, s.index, "srt"),
+                                                preferred_lang.matches_track(&s.lang, &s.title),
+                                            )
+                                        })
                                         .collect();
                                     return (urls, subtitle_notice(&outcome));
                                 }
@@ -1672,7 +1728,16 @@ impl Shell {
                                     [s] => format!("Added {} subtitle", s.title),
                                     many => format!("Added {} subtitles", many.len()),
                                 };
-                                (subs.iter().map(|s| s.url.clone()).collect(), notice)
+                                let urls = subs
+                                    .iter()
+                                    .map(|s| {
+                                        (
+                                            s.url.clone(),
+                                            preferred_lang.matches_track(&s.lang, &s.title),
+                                        )
+                                    })
+                                    .collect();
+                                (urls, notice)
                             }
                             Err(e) => (
                                 Vec::new(),
@@ -1684,26 +1749,31 @@ impl Shell {
                 };
                 worker_inbox.send(Msg::SubtitlesFound {
                     item,
-                    added_urls,
+                    added,
                     notice,
+                    auto,
                 });
             });
         if let Err(e) = spawned {
             inbox.send(Msg::SubtitlesFound {
                 item: ui_item,
-                added_urls: Vec::new(),
+                added: Vec::new(),
                 notice: format!("Subtitle search failed: {e}"),
+                auto,
             });
         }
     }
 
-    /// A Bazarr result arrived: show it for a few seconds and, if the same item is still
-    /// playing, add its subtitle tracks (the first one is selected).
+    /// A subtitle search result arrived: if the same item is still playing, add its subtitle
+    /// tracks. In automatic mode, only a track matching the profile's default language is
+    /// selected (and only if the user hasn't manually chosen a subtitle track); non-matching
+    /// tracks are added as cached so subtitles stay off.
     fn subtitles_found(
         &mut self,
         item: ItemRef,
-        added_urls: Vec<String>,
+        added: Vec<(String, bool)>,
         notice: String,
+        auto: bool,
         now: Instant,
     ) {
         let playing = matches!(
@@ -1714,12 +1784,33 @@ impl Shell {
             // Stopped, or another item is playing now: its OSD is not this search's.
             return;
         }
-        self.subtitle_notice_now(notice, now);
-        // `sub-add … select` makes each added track the selected one, so add them in
-        // reverse: the first URL is added last and ends up selected.
+        let select_idx = if auto {
+            if self.user_chose_subtitle {
+                None
+            } else {
+                added.iter().position(|(_, matches)| *matches)
+            }
+        } else {
+            added
+                .iter()
+                .position(|(_, matches)| *matches)
+                .or((!added.is_empty()).then_some(0))
+        };
+        if !auto || select_idx.is_some() {
+            self.subtitle_notice_now(notice, now);
+        }
         if let Some(s) = self.session.as_mut() {
-            for url in added_urls.iter().rev() {
-                if let Err(e) = s.player().add_external_sub(url) {
+            // Add non-selected tracks first as cached, then the selected track last.
+            for (i, (url, _)) in added.iter().enumerate() {
+                if Some(i) == select_idx {
+                    continue;
+                }
+                if let Err(e) = s.player().add_external_sub_mode(url, false) {
+                    eprintln!("ember: subtitles: {}", scrub(e.to_string()));
+                }
+            }
+            if let Some(i) = select_idx {
+                if let Err(e) = s.player().add_external_sub_mode(&added[i].0, true) {
                     eprintln!("ember: subtitles: {}", scrub(e.to_string()));
                 }
             }
@@ -1857,6 +1948,14 @@ impl Shell {
                     Some(s) if s > 0.0 => url_req.start(s),
                     _ => url_req,
                 };
+                let preferred_sub = d
+                    .store
+                    .profile(self.active_profile)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.subtitle_lang)
+                    .unwrap_or_default();
+                let url_req = url_req.subtitle_lang(preferred_sub.mpv_slang());
                 let details = d
                     .store
                     .details(self.active_profile, &target.item)
@@ -2021,6 +2120,7 @@ impl Shell {
             return;
         }
         self.subtitle_notice_until = None;
+        self.user_chose_subtitle = false;
         let (Some(gl), Some(waker)) = (self.gl.clone(), self.inbox.as_ref().map(|i| i.waker()))
         else {
             eprintln!("ember: no GL context for video");
@@ -2257,6 +2357,7 @@ impl Shell {
         // The end was a real EOF (not an error, not a live stream giving up).
         let mut eof = false;
         let mut props = false;
+        let mut auto_find_subs = false;
         for e in s.drain() {
             match e {
                 Event::FileLoaded => {
@@ -2266,6 +2367,30 @@ impl Shell {
                             if let Some(sync) = self.data.as_ref().and_then(|d| d.sync.as_ref()) {
                                 sync.playback(PlaybackEvent::Start, report(item, s, false));
                             }
+                        }
+                        let preferred = self
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.store.profile(self.active_profile).ok().flatten())
+                            .map(|p| p.subtitle_lang)
+                            .unwrap_or_default();
+                        let matched_id = s.snapshot().sub_tracks().find_map(|t| {
+                            preferred
+                                .matches_track(
+                                    t.lang.as_deref().unwrap_or(""),
+                                    t.title.as_deref().unwrap_or(""),
+                                )
+                                .then_some(t.id)
+                        });
+                        if let Some(id) = matched_id {
+                            if s.snapshot().sid != Some(id) {
+                                let _ = s.player().set_sid(Some(id));
+                            }
+                        } else {
+                            if s.snapshot().sid.is_some() {
+                                let _ = s.player().set_sid(None);
+                            }
+                            auto_find_subs = true;
                         }
                     }
                     props = true;
@@ -2308,6 +2433,9 @@ impl Shell {
             if let Some(osd) = self.osd_mut() {
                 dirty |= osd.update(|st| playback::apply(st, &snap, dur, &fallback));
             }
+        }
+        if auto_find_subs {
+            self.find_subtitles_inner(now, true);
         }
         self.periodic(now);
         if ended {
@@ -2968,7 +3096,12 @@ mod tests {
             no_power: true,
             ..Default::default()
         };
-        (Shell::new(opts, now), now)
+        let mut s = Shell::new(opts, now);
+        // Sample mode seeds two profiles (Han & Nur), so dismiss the startup picker to reach Home.
+        if gate_up(&s) {
+            s.key(Key::Ok, now);
+        }
+        (s, now)
     }
 
     fn press(s: &mut Shell, now: Instant, keys: &[Key]) {
@@ -3008,7 +3141,11 @@ mod tests {
             idle_standby: Some(Duration::from_secs(secs)),
             ..Default::default()
         };
-        (Shell::new(opts, now), now)
+        let mut s = Shell::new(opts, now);
+        if gate_up(&s) {
+            s.key(Key::Ok, now);
+        }
+        (s, now)
     }
 
     #[test]
@@ -3242,14 +3379,15 @@ mod tests {
     }
 
     fn two_profiles() -> (Store, ProfileId) {
-        let mut store = Store::open_in_memory().unwrap();
-        let kids = store.create_profile("Kids", 1).unwrap().id;
-        (store, kids)
+        // Fresh stores seed Han (id 1) and Nur (id 2).
+        (Store::open_in_memory().unwrap(), ProfileId(2))
     }
 
     #[test]
     fn the_gate_shows_only_when_there_is_a_choice_or_a_pin() {
-        let (s, _) = store_shell(Store::open_in_memory().unwrap());
+        let mut one_store = Store::open_in_memory().unwrap();
+        one_store.delete_profile(ProfileId(2)).unwrap();
+        let (s, _) = store_shell(one_store);
         assert!(
             s.stack.is_empty(),
             "one profile without a PIN: straight to Home"
@@ -3262,14 +3400,29 @@ mod tests {
         assert_eq!(s.page, Page::Home, "over Home");
 
         let mut store = Store::open_in_memory().unwrap();
+        store.delete_profile(ProfileId(2)).unwrap();
         store
             .set_profile_pin(ProfileId::DEFAULT, Some("1234"))
             .unwrap();
         let (s, _) = store_shell(store);
         assert!(gate_up(&s), "the only profile has a PIN");
 
-        let (s, _) = shell();
-        assert!(s.stack.is_empty(), "the sample library starts on Home");
+        let now = Instant::now();
+        let sample_shell = Shell::new(
+            Options {
+                sample: true,
+                sample_dir: "unused".into(),
+                no_sfx: true,
+                no_sync: true,
+                no_power: true,
+                ..Default::default()
+            },
+            now,
+        );
+        assert!(
+            gate_up(&sample_shell),
+            "sample library seeds Han and Nur so the picker opens at startup"
+        );
     }
 
     #[test]
@@ -3419,10 +3572,10 @@ mod tests {
         let (mut s, now) = store_shell(Store::open_in_memory().unwrap());
         s.open(Route::Settings, now);
         // Root: Refresh, Audio, Info, Power, Profile → Profile: Switch, Rename, Colour,
-        // Autoplay, Set PIN, Add profile.
+        // Autoplay, Default subtitles, Set PIN, Add profile.
         press(&mut s, now, &[Key::Down; 4]);
         press(&mut s, now, &[Key::Ok]);
-        press(&mut s, now, &[Key::Down; 5]);
+        press(&mut s, now, &[Key::Down; 6]);
         press(&mut s, now, &[Key::Ok]);
         assert!(matches!(s.stack.last(), Some(Layer::Keyboard(_))));
         s.command(
@@ -3435,13 +3588,13 @@ mod tests {
             matches!(s.stack.last(), Some(Layer::Settings(_))),
             "keyboard closed"
         );
-        let kids = st(&s).profiles().unwrap()[1].clone();
+        let kids = st(&s).profiles().unwrap()[2].clone();
         assert_eq!(kids.name, "Kids", "first letter capitalised");
-        assert_eq!(kids.color, 1, "the next free palette colour");
+        assert_eq!(kids.color, 2, "the next free palette colour");
         let Some(Layer::Settings(set)) = s.stack.last() else {
             unreachable!()
         };
-        assert_eq!(set.model().profiles.len(), 2, "Settings refreshed");
+        assert_eq!(set.model().profiles.len(), 3, "Settings refreshed");
 
         // A name the store refuses keeps the keyboard open.
         s.open(
@@ -3483,8 +3636,18 @@ mod tests {
             },
             now,
         );
+        s.command(
+            Command::SetSubtitleLang {
+                id: kids.id.0,
+                lang: "tr".into(),
+            },
+            now,
+        );
         let p = st(&s).profile(kids.id).unwrap().unwrap();
-        assert_eq!((p.autoplay, p.color), (false, 5));
+        assert_eq!(
+            (p.autoplay, p.color, p.subtitle_lang),
+            (false, 5, SubtitleLang::Tr)
+        );
         assert!(
             matches!(s.stack.last(), Some(Layer::Settings(_))),
             "stays open"
@@ -3496,10 +3659,10 @@ mod tests {
         s.open(Route::Settings, now);
         press(&mut s, now, &[Key::Down; 4]);
         press(&mut s, now, &[Key::Ok]);
-        // Switch, Rename, Colour, Autoplay, Set PIN, Add, Delete.
-        press(&mut s, now, &[Key::Down; 6]);
+        // Switch, Rename, Colour, Autoplay, Default subtitles, Set PIN, Add, Delete.
+        press(&mut s, now, &[Key::Down; 7]);
         press(&mut s, now, &[Key::Ok, Key::Up, Key::Ok]);
-        assert_eq!(st(&s).profiles().unwrap().len(), 1);
+        assert_eq!(st(&s).profiles().unwrap().len(), 2);
         assert_eq!(s.active_profile, ProfileId::DEFAULT);
         assert_eq!(st(&s).meta("active_profile").unwrap().as_deref(), Some("1"));
         assert!(s.stack.is_empty());

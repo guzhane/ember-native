@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ember_data::clients::bazarr::find_subtitles_via_bazarr;
+use ember_data::clients::bazarr::find_subtitles_via_bazarr_for;
 use ember_data::clients::jellyfin::{JellyfinSubtitleStream, PlaybackReport};
 use ember_data::clients::mdblist::LookupIds;
 use ember_data::clients::opensubtitles::OpenSubtitles;
@@ -1118,6 +1118,7 @@ pub async fn play(
             },
             subtitles: Vec::new(),
             can_find_subtitles: false,
+            default_subtitle_lang: None,
             autoplay: false,
             next: None,
         })
@@ -1141,8 +1142,15 @@ pub async fn play(
                     .flatten()
                     .map(|d| d.fileinfo)
                     .unwrap_or_default();
+                let active_prof = store.profile(profile).ok().flatten();
+                let default_subtitle_lang = active_prof
+                    .as_ref()
+                    .map(|p| p.subtitle_lang)
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string();
                 let (autoplay, next) = if t.item.kind == dm::Kind::Episode {
-                    let on = store.profile(profile).ok().flatten().is_some_and(|p| p.autoplay);
+                    let on = active_prof.is_some_and(|p| p.autoplay);
                     let next = store.next_episode(&t.item).unwrap_or_else(|e| {
                         eprintln!("ember-web: next_episode: {e}");
                         None
@@ -1151,13 +1159,13 @@ pub async fn play(
                 } else {
                     (false, None)
                 };
-                Ok(Some((t, fileinfo, autoplay, next)))
+                Ok(Some((t, fileinfo, default_subtitle_lang, autoplay, next)))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         }
     };
-    let (target, fileinfo, autoplay, next) = match resolved {
+    let (target, fileinfo, default_subtitle_lang, autoplay, next) = match resolved {
         Ok(Some(v)) => v,
         Ok(None) => return json_err(StatusCode::NOT_FOUND, "item not playable"),
         Err(e) => {
@@ -1217,6 +1225,7 @@ pub async fn play(
         item: ItemRefDto::from(&target.item),
         subtitles,
         can_find_subtitles,
+        default_subtitle_lang: Some(default_subtitle_lang),
         autoplay,
         next,
     })
@@ -1227,20 +1236,34 @@ pub async fn play(
 
 pub async fn find_subtitles(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Path((kind_str, id)): Path<(String, String)>,
 ) -> Response {
-    find_subtitles_inner(state, "jf", &kind_str, &id).await
+    find_subtitles_inner(state, profile, "jf", &kind_str, &id).await
 }
 
 pub async fn find_subtitles_with_source(
     State(state): State<Arc<AppState>>,
+    ActiveProfile(profile): ActiveProfile,
     Path((source_str, kind_str, id)): Path<(String, String, String)>,
 ) -> Response {
-    find_subtitles_inner(state, &source_str, &kind_str, &id).await
+    find_subtitles_inner(state, profile, &source_str, &kind_str, &id).await
+}
+
+fn subtitle_search_languages(preferred: dm::SubtitleLang, configured: &[String]) -> Vec<String> {
+    let mut out = vec![preferred.as_str().to_string()];
+    for l in configured {
+        let code = l.trim().to_ascii_lowercase();
+        if !code.is_empty() && !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    out
 }
 
 async fn find_subtitles_inner(
     state: Arc<AppState>,
+    profile: ProfileId,
     source_str: &str,
     kind_str: &str,
     id: &str,
@@ -1267,7 +1290,7 @@ async fn find_subtitles_inner(
     }
 
     let item_ref = dm::ItemRef::new(source, kind, id);
-    let (bazarr_target, subtitle_lookup) = {
+    let (bazarr_target, subtitle_lookup, preferred_lang) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let bt = if source == dm::Source::Jellyfin {
             match store.bazarr_target(&item_ref) {
@@ -1287,7 +1310,13 @@ async fn find_subtitles_inner(
                 return json_err(StatusCode::INTERNAL_SERVER_ERROR, "store read failed");
             }
         };
-        (bt, sl)
+        let pref = store
+            .profile(profile)
+            .ok()
+            .flatten()
+            .map(|p| p.subtitle_lang)
+            .unwrap_or_default();
+        (bt, sl, pref)
     };
     if bazarr_target.is_none() && subtitle_lookup.is_none() {
         return json_err(StatusCode::NOT_FOUND, "item not found");
@@ -1309,7 +1338,7 @@ async fn find_subtitles_inner(
             };
             match tokio::time::timeout(
                 Duration::from_secs(30),
-                find_subtitles_via_bazarr(bazarr, jf, id, bt),
+                find_subtitles_via_bazarr_for(bazarr, jf, id, bt, Some(preferred_lang.as_str())),
             )
             .await
             {
@@ -1362,14 +1391,14 @@ async fn find_subtitles_inner(
                 .as_deref()
                 .map(|b| OpenSubtitles::with_base(state.api_http.clone(), b))
                 .unwrap_or_else(|| OpenSubtitles::new(state.api_http.clone()));
-            let langs = &state.cfg.bazarr.languages;
+            let langs = subtitle_search_languages(preferred_lang, &state.cfg.bazarr.languages);
             let search_fut = async {
                 match lookup.kind {
-                    dm::Kind::Movie => os.search_movie(&imdb_id, langs).await,
+                    dm::Kind::Movie => os.search_movie(&imdb_id, &langs).await,
                     dm::Kind::Episode => {
                         let season = lookup.season.unwrap_or(1);
                         let episode = lookup.episode.unwrap_or(1);
-                        os.search_episode(&imdb_id, season, episode, langs).await
+                        os.search_episode(&imdb_id, season, episode, &langs).await
                     }
                     dm::Kind::Show => Ok(Vec::new()),
                 }
@@ -1628,6 +1657,9 @@ fn profile_err(e: ProfileError) -> Response {
         ProfileError::NotFound => json_err(StatusCode::NOT_FOUND, "not_found"),
         ProfileError::InvalidName => json_err(StatusCode::BAD_REQUEST, "invalid_name"),
         ProfileError::InvalidPin => json_err(StatusCode::BAD_REQUEST, "invalid_pin"),
+        ProfileError::InvalidSubtitleLang => {
+            json_err(StatusCode::BAD_REQUEST, "invalid_subtitle_lang")
+        }
         ProfileError::CannotDeleteDefault => {
             json_err(StatusCode::CONFLICT, "cannot_delete_default")
         }
@@ -1698,6 +1730,13 @@ pub async fn create_profile(
         Ok(b) => b,
         Err(r) => return r,
     };
+    let subtitle_lang = match body.subtitle_lang.as_deref() {
+        Some(raw) => match dm::SubtitleLang::parse(raw) {
+            Some(l) => Some(l),
+            None => return profile_err(ProfileError::InvalidSubtitleLang),
+        },
+        None => None,
+    };
     let res = with_profiles(
         &state,
         |s| {
@@ -1705,14 +1744,24 @@ pub async fn create_profile(
                 .color
                 .map(palette_index)
                 .unwrap_or_else(|| palette_index(s.profiles().len() as i64));
-            s.create_profile(&body.name, color)
+            let p = s.create_profile(&body.name, color)?;
+            if let Some(lang) = subtitle_lang {
+                s.set_profile_subtitle_lang(p.id, lang)?;
+                return s.profile(p.id).ok_or(ProfileError::NotFound);
+            }
+            Ok(p)
         },
         |store| {
             let color = match body.color {
                 Some(c) => palette_index(c),
                 None => palette_index(store.profiles()?.len() as i64),
             };
-            store.create_profile(&body.name, color)
+            let p = store.create_profile(&body.name, color)?;
+            if let Some(lang) = subtitle_lang {
+                store.set_profile_subtitle_lang(p.id, lang)?;
+                return store.profile(p.id)?.ok_or_else(not_found_store_err);
+            }
+            Ok(p)
         },
     );
     ok_or_response(res, |p| {
@@ -1733,7 +1782,7 @@ pub async fn update_profile(
         Ok(b) => b,
         Err(r) => return r,
     };
-    // Validate everything before the first write, so a bad name changes nothing.
+    // Validate everything before the first write, so a bad name or language changes nothing.
     if body
         .name
         .as_deref()
@@ -1741,6 +1790,13 @@ pub async fn update_profile(
     {
         return profile_err(ProfileError::InvalidName);
     }
+    let subtitle_lang = match body.subtitle_lang.as_deref() {
+        Some(raw) => match dm::SubtitleLang::parse(raw) {
+            Some(l) => Some(l),
+            None => return profile_err(ProfileError::InvalidSubtitleLang),
+        },
+        None => None,
+    };
     let color = body.color.map(palette_index);
     let res = with_profiles(
         &state,
@@ -1754,6 +1810,9 @@ pub async fn update_profile(
             }
             if let Some(on) = body.autoplay {
                 s.set_profile_autoplay(id, on)?;
+            }
+            if let Some(lang) = subtitle_lang {
+                s.set_profile_subtitle_lang(id, lang)?;
             }
             s.profile(id).ok_or(ProfileError::NotFound)
         },
@@ -1769,6 +1828,9 @@ pub async fn update_profile(
             }
             if let Some(on) = body.autoplay {
                 store.set_profile_autoplay(id, on)?;
+            }
+            if let Some(lang) = subtitle_lang {
+                store.set_profile_subtitle_lang(id, lang)?;
             }
             store.profile(id)?.ok_or_else(not_found_store_err)
         },

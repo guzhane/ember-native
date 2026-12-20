@@ -125,6 +125,9 @@ pub struct LoadRequest {
     pub live: bool,
     /// External subtitle files/URLs to add once the file loads.
     pub external_subs: Vec<String>,
+    /// Preferred subtitle language (`slang`, e.g. `"en,eng"` or `"tr,tur"`). When set,
+    /// subtitles in that language are selected automatically even if the audio matches.
+    pub subtitle_lang: Option<String>,
 }
 
 impl LoadRequest {
@@ -152,6 +155,11 @@ impl LoadRequest {
 
     pub fn external_sub(mut self, url: impl Into<String>) -> Self {
         self.external_subs.push(url.into());
+        self
+    }
+
+    pub fn subtitle_lang(mut self, slang: impl Into<String>) -> Self {
+        self.subtitle_lang = Some(slang.into());
         self
     }
 }
@@ -422,6 +430,10 @@ impl Player {
         if let Some(s) = req.start.filter(|s| *s > 0.0) {
             opts.push(("start".into(), Node::String(format!("{s:.3}"))));
         }
+        if let Some(slang) = req.subtitle_lang.as_deref().filter(|s| !s.is_empty()) {
+            opts.push(("slang".into(), Node::String(slang.into())));
+            opts.push(("subs-with-matching-audio".into(), Node::String("yes".into())));
+        }
         if req.live {
             opts.extend(
                 live_options()
@@ -559,7 +571,14 @@ impl Player {
 
     /// Adds an external subtitle (file or URL) to the playing file and selects it.
     pub fn add_external_sub(&mut self, url: &str) -> Result<()> {
-        self.command("sub-add", &["sub-add", url, "select"])
+        self.add_external_sub_mode(url, true)
+    }
+
+    /// Adds an external subtitle (file or URL) to the playing file; when `select` is false,
+    /// the track is added without activating it (`cached`).
+    pub fn add_external_sub_mode(&mut self, url: &str, select: bool) -> Result<()> {
+        let mode = if select { "select" } else { "cached" };
+        self.command("sub-add", &["sub-add", url, mode])
     }
 
     /// Switches the audio output mode at runtime (Settings menu); audio reinitializes.

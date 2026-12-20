@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::art::ArtRegistry;
 use crate::dto::*;
-use ember_data::model::{Profile, ProfileId, Programme};
+use ember_data::model::{Profile, ProfileId, Programme, SubtitleLang};
 use ember_data::store::{normalize_profile_name, valid_pin, ProfileError};
 
 /// `(source, kind, id)` of a sample item.
@@ -28,6 +28,7 @@ struct SampleProfile {
     color: u8,
     pin: String,
     autoplay: bool,
+    subtitle_lang: SubtitleLang,
 }
 
 impl SampleProfile {
@@ -38,6 +39,7 @@ impl SampleProfile {
             color: self.color,
             has_pin: !self.pin.is_empty(),
             autoplay: self.autoplay,
+            subtitle_lang: self.subtitle_lang,
         }
     }
 }
@@ -87,19 +89,30 @@ impl Default for SampleState {
 }
 
 impl SampleState {
-    /// One profile, `Home`, with the sample library's My List, watched marks and
-    /// Continue watching.
+    /// Two seeded profiles (`Han` with English and `Nur` with Turkish), with the sample library's
+    /// My List, watched marks and Continue watching on profile 1.
     pub fn new() -> Self {
         let mut s = Self {
-            profiles: vec![SampleProfile {
-                id: ProfileId::DEFAULT.0,
-                name: "Home".into(),
-                color: 0,
-                pin: String::new(),
-                autoplay: true,
-            }],
+            profiles: vec![
+                SampleProfile {
+                    id: ProfileId::DEFAULT.0,
+                    name: "Han".into(),
+                    color: 0,
+                    pin: String::new(),
+                    autoplay: true,
+                    subtitle_lang: SubtitleLang::En,
+                },
+                SampleProfile {
+                    id: 2,
+                    name: "Nur".into(),
+                    color: 1,
+                    pin: String::new(),
+                    autoplay: true,
+                    subtitle_lang: SubtitleLang::Tr,
+                },
+            ],
             users: HashMap::new(),
-            next_id: 2,
+            next_id: 3,
             seq: 0,
             empty: SampleUser::default(),
         };
@@ -171,6 +184,7 @@ impl SampleState {
             color: color % 8,
             pin: String::new(),
             autoplay: true,
+            subtitle_lang: SubtitleLang::En,
         };
         self.next_id += 1;
         self.profiles.push(p.clone());
@@ -190,6 +204,15 @@ impl SampleState {
 
     pub fn set_profile_autoplay(&mut self, id: ProfileId, on: bool) -> Result<(), ProfileError> {
         self.find_mut(id)?.autoplay = on;
+        Ok(())
+    }
+
+    pub fn set_profile_subtitle_lang(
+        &mut self,
+        id: ProfileId,
+        lang: SubtitleLang,
+    ) -> Result<(), ProfileError> {
+        self.find_mut(id)?.subtitle_lang = lang;
         Ok(())
     }
 
@@ -1411,12 +1434,21 @@ pub fn play(
             },
             subtitles: Vec::new(),
             can_find_subtitles: false,
+            default_subtitle_lang: None,
             autoplay: false,
             next: None,
         });
     }
     let user = sample.user(profile);
-    let autoplay_on = sample.profile(profile).is_some_and(|p| p.autoplay);
+    let active_prof = sample.profile(profile);
+    let autoplay_on = active_prof.as_ref().is_some_and(|p| p.autoplay);
+    let default_subtitle_lang = Some(
+        active_prof
+            .map(|p| p.subtitle_lang)
+            .unwrap_or_default()
+            .as_str()
+            .to_string(),
+    );
     let episode = match kind {
         "show" => find_entry(source, kind, id).map(|show| (show, show_play_target(user, show))),
         "episode" => Some(find_episode(source, id)?),
@@ -1477,6 +1509,7 @@ pub fn play(
         item,
         subtitles: Vec::new(),
         can_find_subtitles: false,
+        default_subtitle_lang,
         autoplay,
         next,
     })

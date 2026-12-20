@@ -270,6 +270,7 @@
       drawerIdx: 0,
       drawerTop: 0,
       selectedSubIdx: -1,
+      userChoseSubtitle: false,
       findingSubtitles: false,
       errorState: false,
       errorBtnIdx: 0,
@@ -2290,6 +2291,43 @@
     return rows;
   }
 
+  function subtitleLangLabel(lang) {
+    return String(lang || '').toLowerCase() === 'tr' ? 'Turkish' : 'English';
+  }
+
+  function subtitleMatchesLang(lang, label, pref) {
+    var p = trimStr(pref).toLowerCase();
+    var l = trimStr(lang).toLowerCase();
+    var t = trimStr(label).toLowerCase();
+    if (p === 'tr') {
+      return l === 'tr' || l === 'tur' || l === 'turkish' || l === 't\u00fcrk\u00e7e' ||
+        l.indexOf('tr-') === 0 || l.indexOf('tr_') === 0 ||
+        t.indexOf('turkish') !== -1 || t.indexOf('t\u00fcrk\u00e7e') !== -1;
+    }
+    if (p === 'en') {
+      return l === 'en' || l === 'eng' || l === 'english' ||
+        l.indexOf('en-') === 0 || l.indexOf('en_') === 0 ||
+        t.indexOf('english') !== -1;
+    }
+    return false;
+  }
+
+  function preferredSubtitleLang(play) {
+    if (!play || play.live) return '';
+    if (play.default_subtitle_lang) return String(play.default_subtitle_lang).toLowerCase();
+    var ap = activeProfile();
+    return (ap && ap.subtitle_lang) ? String(ap.subtitle_lang).toLowerCase() : 'en';
+  }
+
+  function findMatchingSubtitleTrackIndex(pref) {
+    if (!pref || !elVideo.textTracks) return -1;
+    var tt = elVideo.textTracks;
+    for (var ti = 0; ti < tt.length; ti++) {
+      if (subtitleMatchesLang(tt[ti].language, tt[ti].label, pref)) return ti;
+    }
+    return -1;
+  }
+
   function settingsProfileRows() {
     var ap = activeProfile();
     if (!ap) return [];
@@ -2298,6 +2336,7 @@
     rows.push({ id: 'p_rename', label: 'Rename', val: ap.name });
     rows.push({ id: 'p_color', label: 'Colour', val: '', valHtml: '<span class="settings-swatch-wrap"><span class="settings-chev">‹</span><span class="settings-swatch" style="background:' + avatarColor(ap.color) + '"></span><span class="settings-chev">›</span></span>' });
     rows.push({ id: 'p_autoplay', label: 'Autoplay next episode', val: ap.autoplay ? 'On' : 'Off' });
+    rows.push({ id: 'p_subtitle_lang', label: 'Default subtitles', val: subtitleLangLabel(ap.subtitle_lang) });
     if (ap.has_pin) {
       rows.push({ id: 'p_pin_change', label: 'Change PIN', val: '' });
       rows.push({ id: 'p_pin_remove', label: 'Remove PIN', val: '' });
@@ -3044,6 +3083,12 @@
       updateActiveProfile({ autoplay: ap.autoplay }, '');
       return;
     }
+    if (id === 'p_subtitle_lang') {
+      ap.subtitle_lang = (String(ap.subtitle_lang || '').toLowerCase() === 'tr') ? 'en' : 'tr';
+      renderSettings();
+      updateActiveProfile({ subtitle_lang: ap.subtitle_lang }, '');
+      return;
+    }
     if (dir) return;
 
     if (id === 'p_switch') {
@@ -3199,6 +3244,7 @@
     p.seekLastAt = 0;
     if (p.seekTimer) { clearTimeout(p.seekTimer); p.seekTimer = null; }
     p.selectedSubIdx = -1;
+    p.userChoseSubtitle = false;
     p.findingSubtitles = false;
     p.errorState = false;
     p.errorBtnIdx = 0;
@@ -3259,10 +3305,27 @@
       playPromise.catch(function () {});
     }
 
+    var sessionId = play.play_session_id;
     setTimeout(function () {
-      if (elVideo.textTracks) {
-        for (var ti = 0; ti < elVideo.textTracks.length; ti++) {
-          elVideo.textTracks[ti].mode = 'disabled';
+      var cur = state.player;
+      if (!cur.active || !cur.play || cur.play.play_session_id !== sessionId) return;
+      if (play.live) {
+        if (elVideo.textTracks) {
+          for (var ti = 0; ti < elVideo.textTracks.length; ti++) {
+            elVideo.textTracks[ti].mode = 'disabled';
+          }
+        }
+        return;
+      }
+      if (cur.userChoseSubtitle) return;
+      var pref = preferredSubtitleLang(play);
+      var matchIdx = findMatchingSubtitleTrackIndex(pref);
+      if (matchIdx !== -1) {
+        applyActiveSubtitleTrack(matchIdx);
+      } else {
+        applyActiveSubtitleTrack(-1);
+        if (play.can_find_subtitles) {
+          findSubtitlesViaBazarr(true);
         }
       }
     }, 100);
@@ -3298,6 +3361,7 @@
     p.active = false;
     p.play = null;
     p.drawer = null;
+    p.userChoseSubtitle = false;
     p.findingSubtitles = false;
     p.osdVisible = false;
     p.errorState = false;
@@ -3741,13 +3805,14 @@
       closeOsdDrawer();
     } else if (p.drawer === 'subtitles') {
       if (it.action === 'find') {
-        findSubtitlesViaBazarr();
+        findSubtitlesViaBazarr(false);
         return;
       }
       if (it.action === 'style') {
         openOsdDrawer('substyle', p.drawerOpenerIdx);
         return;
       }
+      p.userChoseSubtitle = true;
       applyActiveSubtitleTrack(it.value);
       showToast('Subtitles: ' + it.label, true);
       closeOsdDrawer();
@@ -3765,21 +3830,25 @@
     }
   }
 
-  function findSubtitlesViaBazarr() {
+  function findSubtitlesViaBazarr(auto) {
     var p = state.player;
     if (!p.play || !p.play.item || !p.play.can_find_subtitles) {
-      closeOsdDrawer();
+      if (!auto) closeOsdDrawer();
       return;
     }
     if (p.findingSubtitles) {
-      showToast('Already searching for subtitles…', true);
-      closeOsdDrawer();
+      if (!auto) {
+        showToast('Already searching for subtitles…', true);
+        closeOsdDrawer();
+      }
       return;
     }
 
     p.findingSubtitles = true;
-    closeOsdDrawer();
-    showToast('Searching for subtitles…', true);
+    if (!auto) {
+      closeOsdDrawer();
+      showToast('Searching for subtitles…', true);
+    }
 
     var sessionId = p.play.play_session_id;
     var source = p.play.item.source || 'jf';
@@ -3795,13 +3864,13 @@
       cur.findingSubtitles = false;
 
       if (err) {
-        showToast('Subtitle search failed', true);
+        if (!auto) showToast('Subtitle search failed', true);
         return;
       }
 
       var added = (resp && resp.added) ? resp.added : [];
       if (added.length === 0) {
-        showToast((resp && resp.message) ? resp.message : 'No subtitles found', true);
+        if (!auto) showToast((resp && resp.message) ? resp.message : 'No subtitles found', true);
         return;
       }
 
@@ -3815,7 +3884,9 @@
         existingSrc[trs[ei].getAttribute('src') || ''] = true;
       }
 
+      var pref = preferredSubtitleLang(cur.play);
       var newTrackIdx = -1;
+      var matchedTrackIdx = -1;
       for (var a = 0; a < added.length; a++) {
         var sub = added[a];
         var dup = false;
@@ -3831,24 +3902,43 @@
         if (existingSrc[src]) continue;
         existingSrc[src] = true;
 
+        var idx = elVideo.textTracks ? elVideo.textTracks.length : 0;
         if (newTrackIdx === -1) {
-          newTrackIdx = elVideo.textTracks ? elVideo.textTracks.length : 0;
+          newTrackIdx = idx;
+        }
+        var subLabel = sub.label || sub.title || sub.lang || sub.language || ('Subtitle ' + (a + 1));
+        var subLang = sub.lang || sub.language || 'en';
+        if (matchedTrackIdx === -1 && subtitleMatchesLang(subLang, subLabel, pref)) {
+          matchedTrackIdx = idx;
         }
         var tr = document.createElement('track');
         tr.kind = 'subtitles';
-        tr.label = sub.label || sub.title || sub.lang || sub.language || ('Subtitle ' + (a + 1));
-        tr.srclang = sub.lang || sub.language || 'en';
+        tr.label = subLabel;
+        tr.srclang = subLang;
         tr.src = src;
         tr.addEventListener('load', renderActiveSubtitleCues);
         elVideo.appendChild(tr);
       }
 
-      if (newTrackIdx !== -1 && elVideo.textTracks) {
-        applyActiveSubtitleTrack(newTrackIdx);
+      if (elVideo.textTracks) {
+        if (auto) {
+          if (!cur.userChoseSubtitle) {
+            var pick = matchedTrackIdx !== -1 ? matchedTrackIdx : findMatchingSubtitleTrackIndex(pref);
+            if (pick !== -1) {
+              applyActiveSubtitleTrack(pick);
+              showToast('Subtitles: ' + subtitleLangLabel(pref), true);
+            }
+          }
+        } else {
+          var manualPick = matchedTrackIdx !== -1 ? matchedTrackIdx : newTrackIdx;
+          if (manualPick !== -1) {
+            applyActiveSubtitleTrack(manualPick);
+          }
+        }
       }
 
       buildOsdActions();
-      showToast(resp.message || 'Subtitles added', true);
+      if (!auto) showToast(resp.message || 'Subtitles added', true);
     });
   }
 

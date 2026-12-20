@@ -273,6 +273,8 @@ pub struct PlayDto {
     pub item: ItemRefDto,
     pub subtitles: Vec<SubtitleDto>,
     pub can_find_subtitles: bool,
+    /// The active profile's preferred default subtitle language (`"en"` or `"tr"`); `None` for live TV.
+    pub default_subtitle_lang: Option<String>,
     /// The active profile's Up-next autoplay setting; always false for live and movies.
     pub autoplay: bool,
     /// The episode after this one (episodes only); `None` at the end of a show.
@@ -306,6 +308,8 @@ pub struct ProfileDto {
     pub color: u8,
     pub has_pin: bool,
     pub autoplay: bool,
+    /// Default subtitle language (`"en"` or `"tr"`).
+    pub subtitle_lang: String,
 }
 
 impl From<&dm::Profile> for ProfileDto {
@@ -316,6 +320,7 @@ impl From<&dm::Profile> for ProfileDto {
             color: p.color,
             has_pin: p.has_pin,
             autoplay: p.autoplay,
+            subtitle_lang: p.subtitle_lang.as_str().to_string(),
         }
     }
 }
@@ -326,6 +331,9 @@ pub struct CreateProfileReq {
     /// Palette index (taken modulo 8); the next palette colour when missing.
     #[serde(default)]
     pub color: Option<i64>,
+    /// Default subtitle language (`"en"` or `"tr"`); defaults to `"en"`.
+    #[serde(default)]
+    pub subtitle_lang: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -336,6 +344,8 @@ pub struct UpdateProfileReq {
     pub color: Option<i64>,
     #[serde(default)]
     pub autoplay: Option<bool>,
+    #[serde(default)]
+    pub subtitle_lang: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

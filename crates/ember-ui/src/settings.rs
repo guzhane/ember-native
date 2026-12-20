@@ -63,6 +63,7 @@ pub enum ProfileRow {
     Rename,
     Colour,
     Autoplay,
+    Subtitles,
     SetPin,
     ChangePin,
     RemovePin,
@@ -77,6 +78,7 @@ impl ProfileRow {
             ProfileRow::Rename => "Rename",
             ProfileRow::Colour => "Colour",
             ProfileRow::Autoplay => "Autoplay next episode",
+            ProfileRow::Subtitles => "Default subtitles",
             ProfileRow::SetPin => "Set PIN",
             ProfileRow::ChangePin => "Change PIN",
             ProfileRow::RemovePin => "Remove PIN",
@@ -93,6 +95,7 @@ pub fn profile_rows(p: &ProfileModel) -> Vec<ProfileRow> {
         ProfileRow::Rename,
         ProfileRow::Colour,
         ProfileRow::Autoplay,
+        ProfileRow::Subtitles,
     ];
     if p.has_pin {
         rows.extend([ProfileRow::ChangePin, ProfileRow::RemovePin]);
@@ -301,6 +304,21 @@ impl Settings {
                 }
                 Outcome::Command(Command::SetAutoplay { id, on: p.autoplay })
             }
+            (ProfileRow::Subtitles, Key::Left | Key::Right | Key::Ok) => {
+                let next = if p.subtitle_lang.eq_ignore_ascii_case("tr") {
+                    "en"
+                } else {
+                    "tr"
+                };
+                p.subtitle_lang = next.into();
+                if let Some(q) = self.model.profiles.iter_mut().find(|q| q.id == id) {
+                    q.subtitle_lang = p.subtitle_lang.clone();
+                }
+                Outcome::Command(Command::SetSubtitleLang {
+                    id,
+                    lang: p.subtitle_lang.clone(),
+                })
+            }
             (_, Key::Ok) => {
                 let pin = |purpose| {
                     Outcome::Open(Route::PinPad {
@@ -328,7 +346,9 @@ impl Settings {
                         self.focus = 1;
                         Outcome::Changed
                     }
-                    ProfileRow::Colour | ProfileRow::Autoplay => Outcome::Consumed,
+                    ProfileRow::Colour | ProfileRow::Autoplay | ProfileRow::Subtitles => {
+                        Outcome::Consumed
+                    }
                 }
             }
             _ => Outcome::Consumed,
@@ -530,6 +550,16 @@ impl Screen for Settings {
                             let v = if p.autoplay { "On" } else { "Off" };
                             Self::row(r, rect, row.label(), v, false, focused);
                         }
+                        ProfileRow::Subtitles => {
+                            Self::row(
+                                r,
+                                rect,
+                                row.label(),
+                                p.subtitle_lang_label(),
+                                false,
+                                focused,
+                            );
+                        }
                         _ => Self::row(r, rect, row.label(), "", false, focused),
                     }
                 }
@@ -702,6 +732,7 @@ mod tests {
             color: 2,
             has_pin,
             autoplay: true,
+            subtitle_lang: "en".into(),
         }
     }
 
@@ -711,17 +742,19 @@ mod tests {
         let s = with_profile(profile(2, false));
         assert_eq!(
             s.profile_rows(),
-            vec![Switch, Rename, Colour, Autoplay, SetPin, Add, Delete]
+            vec![Switch, Rename, Colour, Autoplay, Subtitles, SetPin, Add, Delete]
         );
         let s = with_profile(profile(2, true));
         assert_eq!(
             s.profile_rows(),
-            vec![Switch, Rename, Colour, Autoplay, ChangePin, RemovePin, Add, Delete]
+            vec![
+                Switch, Rename, Colour, Autoplay, Subtitles, ChangePin, RemovePin, Add, Delete
+            ]
         );
         let s = with_profile(profile(1, true));
         assert_eq!(
             s.profile_rows(),
-            vec![Switch, Rename, Colour, Autoplay, ChangePin, RemovePin, Add],
+            vec![Switch, Rename, Colour, Autoplay, Subtitles, ChangePin, RemovePin, Add],
             "profile 1 can't be deleted"
         );
     }
@@ -758,6 +791,20 @@ mod tests {
         );
         assert_eq!(
             press(&mut s, &[Key::Down, Key::Ok]),
+            Outcome::Command(Command::SetSubtitleLang {
+                id: 2,
+                lang: "tr".into()
+            })
+        );
+        assert_eq!(
+            press(&mut s, &[Key::Left]),
+            Outcome::Command(Command::SetSubtitleLang {
+                id: 2,
+                lang: "en".into()
+            })
+        );
+        assert_eq!(
+            press(&mut s, &[Key::Down, Key::Ok]),
             Outcome::Open(Route::PinPad {
                 purpose: PinPurpose::Change { profile: 2 },
                 name: "Sam".into()
@@ -781,10 +828,10 @@ mod tests {
         assert_eq!(press(&mut s, &[Key::Down, Key::Ok]), Outcome::Changed);
         assert_eq!((s.level(), s.focus()), (Level::ConfirmDelete, 1));
         assert_eq!(press(&mut s, &[Key::Ok]), Outcome::Changed);
-        assert_eq!((s.level(), s.focus()), (Level::Profile, 7));
+        assert_eq!((s.level(), s.focus()), (Level::Profile, 8));
         press(&mut s, &[Key::Ok]);
         assert_eq!(press(&mut s, &[Key::Back]), Outcome::Changed);
-        assert_eq!((s.level(), s.focus()), (Level::Profile, 7), "Back returns to Profile");
+        assert_eq!((s.level(), s.focus()), (Level::Profile, 8), "Back returns to Profile");
         press(&mut s, &[Key::Ok]);
         assert_eq!(
             press(&mut s, &[Key::Up, Key::Ok]),
@@ -799,7 +846,10 @@ mod tests {
     fn set_pin_row_and_refresh() {
         let mut s = with_profile(profile(2, false));
         assert_eq!(
-            press(&mut s, &[Key::Down, Key::Down, Key::Down, Key::Down, Key::Ok]),
+            press(
+                &mut s,
+                &[Key::Down, Key::Down, Key::Down, Key::Down, Key::Down, Key::Ok]
+            ),
             Outcome::Open(Route::PinPad {
                 purpose: PinPurpose::Set { profile: 2 },
                 name: "Sam".into()
