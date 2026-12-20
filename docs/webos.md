@@ -220,18 +220,20 @@ sent on every progress call, unchanged, so Jellyfin transcode sessions stay aliv
 ## Upgrading to profiles
 
 - **Update the Pi's `ember` and `ember-web` together.** Both binaries share `ember.db`. Schema
-  migration v5 changes the database, and a binary refuses to open a database whose schema
+  migration v6 changes the database, and a binary refuses to open a database whose schema
   version is newer than it knows. An older `ember` therefore cannot start on the upgraded
   database, and an older `ember-web` cannot serve it.
 - **Back up `ember.db` before deploying.** The database is
   `~/.local/share/ember/ember.db` for the `ember` user. Stop `ember.service` and
   `ember-web.service`, then copy `ember.db` together with any `ember.db-wal` and
   `ember.db-shm` files that exist.
-- **Migration v5 rebuilds `watch_history` and `my_list`.** Existing Trex history and My List
+- **Migration v6 rebuilds `watch_history` and `my_list`.** Existing Trex history and My List
   rows move to profile 1 (`Home`). Jellyfin played and in-progress state is copied into profile 1
   as well, so the existing Jellyfin "Continue watching" and played flags carry over. No other
   profile exists until one is created.
-- **Rolling back means restoring the backup.** An older build cannot read the v5 schema, so
+- **v5 is the Spotlight history table.** It comes from the unmerged `home-page-more-dynamic`
+  branch, whose build already moved the Pi's database to v5; it is created only if missing.
+- **Rolling back means restoring the backup.** An older build cannot read the v6 schema, so
   reverting the binaries alone does not work. Restore the `ember.db` copy made before the upgrade
   while the services are stopped.
 - **Jellyfin is still one account.** Jellyfin playback session reports go to the single

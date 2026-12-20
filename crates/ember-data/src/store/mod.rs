@@ -276,12 +276,39 @@ mod tests {
         conn.execute_batch(seed).unwrap();
     }
 
+    /// A Pi database that ran home-page-more-dynamic's v5 (spotlight_history, no IF NOT EXISTS)
+    /// must still get the profiles migration, keeping its user state and spotlight rows.
+    #[test]
+    fn spotlight_v5_database_gets_profiles() {
+        use crate::model::ProfileId;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ember.db");
+        v4_db(
+            &p,
+            "CREATE TABLE spotlight_history(day INTEGER NOT NULL, source TEXT NOT NULL,
+               kind TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(day, source, kind, id));
+             CREATE INDEX spot_hist_day ON spotlight_history(day);
+             INSERT INTO spotlight_history VALUES(1, 'jf', 'movie', 'jm1');
+             INSERT INTO watch_history(kind, id, series_id, season, episode, pos, total, finished, updated)
+               VALUES('movie', '3', '', 0, 0, 600, 6000, 0, 100);
+             INSERT INTO my_list(source, kind, id, title, poster, year, added)
+               VALUES('trex', 'show', '10', 'Dark', 'p.jpg', NULL, 20);
+             PRAGMA user_version = 5;",
+        );
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 6);
+        assert_eq!(s.profiles().unwrap()[0].id, ProfileId::DEFAULT);
+        assert_eq!(count(&s, "SELECT count(*) FROM spotlight_history"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM watch_history WHERE profile = 1"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM my_list WHERE profile = 1"), 1);
+    }
+
     fn count(s: &Store, sql: &str) -> i64 {
         s.conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
     #[test]
-    fn v4_to_v5_moves_user_state_to_profile_1() {
+    fn v4_to_v6_moves_user_state_to_profile_1() {
         use crate::model::{ItemRef, Kind, ProfileId};
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("ember.db");
@@ -307,7 +334,7 @@ mod tests {
                ('trex', 'show', '10', 'Dark', 'p.jpg', NULL, 20);",
         );
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 5);
+        assert_eq!(s.schema_version().unwrap(), 6);
         let profiles = s.profiles().unwrap();
         assert_eq!(profiles.len(), 1);
         assert_eq!(

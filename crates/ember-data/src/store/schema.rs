@@ -29,12 +29,25 @@ pub fn migrations() -> Vec<String> {
         // v4: "Because you watched" was dropped (removed from the Kodi setup on purpose).
         "DELETE FROM home_rows WHERE row = 'because'; DELETE FROM meta WHERE key = 'because_title';"
             .to_string(),
-        // v5: profiles; watch history (now both sources) and My List per profile.
-        V5.to_string(),
+        // v5: Spotlight history (from the unmerged home-page-more-dynamic branch, which a Pi
+        // already ran; `IF NOT EXISTS` keeps it harmless on databases that have it).
+        SPOTLIGHT_HISTORY.to_string(),
+        // v6: profiles; watch history (now both sources) and My List per profile.
+        PROFILES.to_string(),
     ]
 }
 
-const V5: &str = r#"
+const SPOTLIGHT_HISTORY: &str = r#"
+CREATE TABLE IF NOT EXISTS spotlight_history(
+  day INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  PRIMARY KEY(day, source, kind, id));
+CREATE INDEX IF NOT EXISTS spot_hist_day ON spotlight_history(day);
+"#;
+
+const PROFILES: &str = r#"
 CREATE TABLE profiles(
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -47,34 +60,34 @@ INSERT INTO profiles(id, name, color, created, sort) VALUES(1, 'Home', 0, strfti
 
 -- Movies: one row each. Trex episodes: only the latest per show. Jellyfin episodes: one row
 -- per episode.
-CREATE TABLE watch_history_v5(
+CREATE TABLE watch_history_v6(
   profile INTEGER NOT NULL, source TEXT NOT NULL,          -- 'jf' | 'trex' (Source::as_str)
   kind TEXT NOT NULL, id TEXT NOT NULL, series_id TEXT NOT NULL DEFAULT '',
   season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0,
   pos INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
   finished INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(profile, source, kind, id));
-INSERT INTO watch_history_v5(profile, source, kind, id, series_id, season, episode, pos, total, finished, updated)
+INSERT INTO watch_history_v6(profile, source, kind, id, series_id, season, episode, pos, total, finished, updated)
   SELECT 1, 'trex', kind, id, series_id, season, episode, pos, total, finished, updated FROM watch_history;
 -- Seed profile 1 from the Jellyfin mirror so nothing is lost on upgrade.
-INSERT OR IGNORE INTO watch_history_v5(profile, source, kind, id, pos, total, finished, updated)
+INSERT OR IGNORE INTO watch_history_v6(profile, source, kind, id, pos, total, finished, updated)
   SELECT 1, 'jf', 'movie', id, position_secs, runtime_secs, played, last_played FROM jellyfin_items
   WHERE kind = 'movie' AND (played != 0 OR position_secs >= 30);
-INSERT OR IGNORE INTO watch_history_v5(profile, source, kind, id, series_id, season, episode, pos, total, finished, updated)
+INSERT OR IGNORE INTO watch_history_v6(profile, source, kind, id, series_id, season, episode, pos, total, finished, updated)
   SELECT 1, 'jf', 'episode', id, series_id, season, episode, position_secs, runtime_secs, played, last_played
   FROM jellyfin_episodes WHERE played != 0 OR position_secs > 0;
 DROP TABLE watch_history;
-ALTER TABLE watch_history_v5 RENAME TO watch_history;
+ALTER TABLE watch_history_v6 RENAME TO watch_history;
 CREATE INDEX wh_profile_updated ON watch_history(profile, updated);
 CREATE INDEX wh_profile_series ON watch_history(profile, source, series_id);
 
-CREATE TABLE my_list_v5(profile INTEGER NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+CREATE TABLE my_list_v6(profile INTEGER NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
   title TEXT NOT NULL DEFAULT '', poster TEXT NOT NULL DEFAULT '', year INTEGER, added INTEGER NOT NULL,
   PRIMARY KEY(profile, source, kind, id));
-INSERT INTO my_list_v5(profile, source, kind, id, title, poster, year, added)
+INSERT INTO my_list_v6(profile, source, kind, id, title, poster, year, added)
   SELECT 1, source, kind, id, title, poster, year, added FROM my_list;
 DROP TABLE my_list;
-ALTER TABLE my_list_v5 RENAME TO my_list;
+ALTER TABLE my_list_v6 RENAME TO my_list;
 CREATE INDEX ml_profile_added ON my_list(profile, added);
 "#;
 
