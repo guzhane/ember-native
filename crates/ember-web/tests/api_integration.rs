@@ -181,6 +181,21 @@ fn populated_store(art_file: &std::path::Path) -> Store {
                 categories: vec!["10".into()],
                 ..Default::default()
             },
+            TrexMovieRow {
+                stream_id: 503,
+                title: "Blade Runner 2049".into(),
+                norm: "blade runner 2049".into(),
+                mkey: "blade runner 2049".into(),
+                year: Some(2017),
+                rating: Some(8.0),
+                icon: art_file.to_string_lossy().into_owned(),
+                added: t - 50,
+                ext: "mkv".into(),
+                name: "Blade Runner 2049 (2017)".into(),
+                pref: 0,
+                categories: vec!["20".into()],
+                ..Default::default()
+            },
         ],
         series: vec![TrexSeriesRow {
             series_id: 601,
@@ -226,7 +241,7 @@ fn populated_store(art_file: &std::path::Path) -> Store {
             "spotlight",
             &[
                 ItemRef::jf(ember_data::model::Kind::Movie, "jfm1"),
-                ItemRef::trex(ember_data::model::Kind::Movie, "502"),
+                ItemRef::trex(ember_data::model::Kind::Movie, "503"),
             ],
         )
         .unwrap();
