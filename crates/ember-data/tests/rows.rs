@@ -649,6 +649,19 @@ fn daily_picks_quality_floor_interleave_and_cooldown() {
         pref: 0,
         ..Default::default()
     });
+    // Cross-source duplicate of jf_dup WITHOUT tmdb (matches via mkey + year).
+    cat.movies.push(TrexMovieRow {
+        stream_id: 9006,
+        title: "Shared Masterpiece".into(),
+        norm: "shared masterpiece".into(),
+        mkey: "shared masterpiece".into(),
+        year: Some(2020),
+        tmdb: None,
+        rating: Some(8.2),
+        icon: "https://img/tx_dup_notmdb.jpg".into(),
+        pref: 0,
+        ..Default::default()
+    });
     // Excluded Trex movies: CAM, low rating, bogus rating, missing poster.
     cat.movies.push(TrexMovieRow {
         stream_id: 9002,
@@ -747,6 +760,7 @@ fn daily_picks_quality_floor_interleave_and_cooldown() {
         ItemRef::trex(Kind::Movie, "9003"),
         ItemRef::trex(Kind::Movie, "9004"),
         ItemRef::trex(Kind::Movie, "9005"),
+        ItemRef::trex(Kind::Movie, "9006"),
         ItemRef::trex(Kind::Movie, "101"),
     ];
     for b in &bad {
@@ -796,6 +810,7 @@ fn daily_picks_quality_floor_interleave_and_cooldown() {
     assert_eq!(backfill.len(), rows::ROW_BUF);
     assert_eq!(backfill[0], ItemRef::jf(Kind::Movie, "jf_dup"));
     assert!(!backfill.contains(&ItemRef::trex(Kind::Movie, "9001")));
+    assert!(!backfill.contains(&ItemRef::trex(Kind::Movie, "9006")));
 }
 
 #[test]
@@ -889,4 +904,99 @@ fn daily_theme_rotates_themes_and_skips_recent_and_thin_themes() {
     assert!(items2.len() >= 8);
     assert!(!items2.contains(&ItemRef::trex(Kind::Movie, "201")));
     assert!(!items2.contains(&ItemRef::trex(Kind::Movie, "101")));
+}
+
+#[test]
+fn daily_theme_prioritizes_unwatched_and_dedupes_without_tmdb() {
+    let mut s = Store::open_in_memory().unwrap();
+    // Seed a played Jellyfin movie and an unwatched Jellyfin movie (with tmdb) matching 90s_thrillers.
+    s.replace_jellyfin_library(
+        &[
+            JellyfinItemRow {
+                id: "jf_seen_90s".into(),
+                kind: "movie".into(),
+                title: "Seen Nineties Thriller".into(),
+                sort_name: "Seen Nineties Thriller".into(),
+                year: Some(1995),
+                tmdb: Some("950001".into()),
+                genres: "Thriller".into(),
+                rating: Some(6.9),
+                poster: "https://img/jf_seen_90s.jpg".into(),
+                played: true,
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_unwatched_90s".into(),
+                kind: "movie".into(),
+                title: "Unwatched Nineties Thriller".into(),
+                sort_name: "Unwatched Nineties Thriller".into(),
+                year: Some(1996),
+                tmdb: Some("950002".into()),
+                genres: "Thriller".into(),
+                rating: Some(6.9),
+                poster: "https://img/jf_unwatched_90s.jpg".into(),
+                played: false,
+                ..Default::default()
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+
+    // Seed Trex copies matching 90s_thrillers, including a no-tmdb duplicate of jf_unwatched_90s.
+    let mut cat = TrexCatalogue {
+        categories: vec![(
+            "movie".into(),
+            "c_thr".into(),
+            "Thriller".into(),
+            "Thriller".into(),
+        )],
+        ..Default::default()
+    };
+    cat.movies.push(TrexMovieRow {
+        stream_id: 700,
+        title: "Unwatched Nineties Thriller".into(),
+        norm: "unwatched nineties thriller".into(),
+        mkey: "unwatched nineties thriller".into(),
+        year: Some(1996),
+        tmdb: None,
+        rating: Some(6.9),
+        icon: "https://img/tx_dup_90s.jpg".into(),
+        pref: 0,
+        categories: vec!["c_thr".into()],
+        ..Default::default()
+    });
+    for i in 1..=8 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 700 + i,
+            title: format!("Fresh Thriller {i}"),
+            norm: format!("fresh thriller {i}"),
+            mkey: format!("fresh thriller {i}"),
+            year: Some(1994),
+            tmdb: Some(format!("{}", 951_000 + i)),
+            rating: Some(6.9),
+            icon: format!("https://img/ft_{i}.jpg"),
+            pref: 0,
+            categories: vec!["c_thr".into()],
+            ..Default::default()
+        });
+    }
+    s.replace_trex_catalogue(&cat).unwrap();
+
+    for day in 100..105 {
+        let (id, _title, items) = discover::daily_theme(&s, day, &HashSet::new())
+            .unwrap()
+            .expect("should pick 90s_thrillers");
+        assert_eq!(id, "90s_thrillers");
+        assert_eq!(items.len(), 10);
+        // No-tmdb Trex copy 700 must be deduped against jf_unwatched_90s (same title + year).
+        assert!(items.contains(&ItemRef::jf(Kind::Movie, "jf_unwatched_90s")));
+        assert!(!items.contains(&ItemRef::trex(Kind::Movie, "700")));
+        // Played Jellyfin item must always be placed behind all unwatched items.
+        assert_eq!(
+            items.last(),
+            Some(&ItemRef::jf(Kind::Movie, "jf_seen_90s")),
+            "played Jellyfin item should trail unwatched items on day {day}"
+        );
+    }
 }
