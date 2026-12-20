@@ -1031,7 +1031,9 @@ async fn compute_rows(eng: &Engine, store: &mut Store, problems: &mut Vec<String
     let rm = check("resolve movies", rows::resolve(store, Kind::Movie, &wm));
     let rs = check("resolve shows", rows::resolve(store, Kind::Show, &ws));
     let t = now();
-    let (year, _, _) = crate::text::civil_from_days(rows::local_day(t));
+    let day = rows::local_day(t);
+    let (year, _, _) = crate::text::civil_from_days(day);
+    let empty_seen = std::collections::HashMap::new();
     // Trending first: New skips anything already trending.
     for (kind, resolved, new_cat, k) in [
         (
@@ -1047,17 +1049,18 @@ async fn compute_rows(eng: &Engine, store: &mut Store, problems: &mut Vec<String
             "show",
         ),
     ] {
-        let trend = rows::trex_trending(store, c, kind, resolved, year as i32).await;
+        let trend =
+            rows::trex_trending(store, c, kind, resolved, year as i32, day, &empty_seen).await;
         keep_or_set(store, &format!("trex_{k}_trend"), &trend);
         let trend_now = store
             .home_row(&format!("trex_{k}_trend"))
             .unwrap_or_default();
-        match rows::trex_new(store, kind, new_cat, &trend_now) {
+        match rows::trex_new(store, kind, new_cat, &trend_now, t, day, &empty_seen) {
             Ok(new) => keep_or_set(store, &format!("trex_{k}_new"), &new),
             Err(e) => problem(problems, eng, format!("rows: trex new: {e}")),
         }
     }
-    let spot = rows::spotlight(store, c, &rm, &rs, rows::local_day(t)).await;
+    let spot = rows::spotlight(store, c, &rm, &rs, day).await;
     if !spot.is_empty() {
         let _ = store.set_home_row("spotlight", &spot);
     }
