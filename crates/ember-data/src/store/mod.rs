@@ -296,7 +296,7 @@ mod tests {
              PRAGMA user_version = 5;",
         );
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 6);
+        assert_eq!(s.schema_version().unwrap(), 8);
         assert_eq!(s.profiles().unwrap()[0].id, ProfileId::DEFAULT);
         assert_eq!(count(&s, "SELECT count(*) FROM spotlight_history"), 1);
         assert_eq!(count(&s, "SELECT count(*) FROM watch_history WHERE profile = 1"), 1);
@@ -334,16 +334,26 @@ mod tests {
                ('trex', 'show', '10', 'Dark', 'p.jpg', NULL, 20);",
         );
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 6);
+        assert_eq!(s.schema_version().unwrap(), 8);
         let profiles = s.profiles().unwrap();
-        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles.len(), 2);
         assert_eq!(
             (
                 profiles[0].id,
                 profiles[0].name.as_str(),
-                profiles[0].has_pin
+                profiles[0].has_pin,
+                profiles[0].subtitle_lang,
             ),
-            (ProfileId::DEFAULT, "Home", false)
+            (ProfileId::DEFAULT, "Han", false, crate::model::SubtitleLang::En)
+        );
+        assert_eq!(
+            (
+                profiles[1].id,
+                profiles[1].name.as_str(),
+                profiles[1].has_pin,
+                profiles[1].subtitle_lang,
+            ),
+            (ProfileId(2), "Nur", false, crate::model::SubtitleLang::Tr)
         );
         type Row = (
             i64,
@@ -495,7 +505,39 @@ mod tests {
         // Reopening runs nothing again.
         let s = Store::open(&p).unwrap();
         assert_eq!(count(&s, "SELECT COUNT(*) FROM watch_history"), 7);
-        assert_eq!(count(&s, "SELECT COUNT(*) FROM profiles"), 1);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM profiles"), 2);
+    }
+
+    #[test]
+    fn v6_custom_profiles_are_preserved_by_v7() {
+        use crate::model::{ProfileId, SubtitleLang};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ember.db");
+        let conn = Connection::open(&p).unwrap();
+        for (i, sql) in schema::migrations().into_iter().take(6).enumerate() {
+            conn.execute_batch(&sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO profiles(id, name, color, created, sort) VALUES(2, 'Guest', 3, 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 8);
+        let profiles = s.profiles().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(
+            (profiles[0].id, profiles[0].name.as_str(), profiles[0].subtitle_lang),
+            (ProfileId::DEFAULT, "Home", SubtitleLang::En)
+        );
+        assert_eq!(
+            (profiles[1].id, profiles[1].name.as_str(), profiles[1].subtitle_lang),
+            (ProfileId(2), "Guest", SubtitleLang::En)
+        );
     }
 
     #[test]
