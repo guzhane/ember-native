@@ -1268,6 +1268,19 @@ async fn profile_picks_blends_cached_trakt_related() {
                 poster: "https://img/gits.jpg".into(),
                 ..Default::default()
             },
+            JellyfinItemRow {
+                id: "jf_noposter_rel".into(),
+                kind: "movie".into(),
+                title: "No Poster Related".into(),
+                sort_name: "No Poster Related".into(),
+                year: Some(2002),
+                imdb: Some("tt9900001".into()),
+                tmdb: Some("9901".into()),
+                genres: "Action".into(),
+                rating: Some(8.0),
+                poster: String::new(),
+                ..Default::default()
+            },
         ],
         &[],
     )
@@ -1294,6 +1307,20 @@ async fn profile_picks_blends_cached_trakt_related() {
         categories: vec!["c_neo".into()],
         ..Default::default()
     });
+    // Trakt-related Trex item with bogus rating >= 9.9 must be skipped.
+    cat.movies.push(TrexMovieRow {
+        stream_id: 302,
+        title: "Bogus Rating Related".into(),
+        norm: "bogus rating related".into(),
+        mkey: "bogus rating related".into(),
+        year: Some(2003),
+        tmdb: Some("9902".into()),
+        rating: Some(9.9),
+        icon: "https://img/bogus_rel.jpg".into(),
+        pref: 0,
+        categories: vec!["c_neo".into()],
+        ..Default::default()
+    });
     for i in 1..=10 {
         cat.movies.push(TrexMovieRow {
             stream_id: 400 + i,
@@ -1315,8 +1342,25 @@ async fn profile_picks_blends_cached_trakt_related() {
     s.mark_watched(p1, &ItemRef::jf(Kind::Movie, "jf_matrix"), true)
         .unwrap();
 
-    // Seed trakt_cache with related:movie:tt0133093 (including one unplayable item).
+    // Seed trakt_cache with related:movie:tt0133093 (including empty-poster, bogus-rating, and unplayable items).
     let related = vec![
+        TraktTitle {
+            title: "No Poster Related".into(),
+            year: Some(2002),
+            ids: TraktIds {
+                imdb: Some("tt9900001".into()),
+                tmdb: Some(9901),
+                ..Default::default()
+            },
+        },
+        TraktTitle {
+            title: "Bogus Rating Related".into(),
+            year: Some(2003),
+            ids: TraktIds {
+                tmdb: Some(9902),
+                ..Default::default()
+            },
+        },
         TraktTitle {
             title: "Dark City".into(),
             year: Some(1998),
@@ -1356,6 +1400,8 @@ async fn profile_picks_blends_cached_trakt_related() {
     assert_eq!(picks_cached.len(), 8);
     assert_eq!(picks_cached[0], ItemRef::trex(Kind::Movie, "301"));
     assert_eq!(picks_cached[1], ItemRef::jf(Kind::Movie, "jf_gits"));
+    assert!(!picks_cached.contains(&ItemRef::jf(Kind::Movie, "jf_noposter_rel")));
+    assert!(!picks_cached.contains(&ItemRef::trex(Kind::Movie, "302")));
 
     // Also verify mock HTTP Trakt lookup via by_tmdb -> related when seed only has tmdb.
     let server = MockServer::start().await;

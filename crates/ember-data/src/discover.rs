@@ -1222,6 +1222,38 @@ async fn trakt_seed_id(
         .filter(|s| !s.is_empty()))
 }
 
+fn resolved_meets_quality_floor(store: &Store, item: &ItemRef) -> Result<bool> {
+    let row: Option<(String, Option<f64>)> = match (item.source, item.kind) {
+        (Source::Jellyfin, Kind::Movie | Kind::Show) => store
+            .conn
+            .prepare_cached("SELECT poster, rating FROM jellyfin_items WHERE id = ?")?
+            .query_row([&item.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?,
+        (Source::Trex, Kind::Movie) => match item.id.parse::<i64>() {
+            Ok(id) => store
+                .conn
+                .prepare_cached(
+                    &store.g("SELECT icon, rating FROM trex_movies WHERE stream_id = ?")?,
+                )?
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?,
+            Err(_) => None,
+        },
+        (Source::Trex, Kind::Show) => match item.id.parse::<i64>() {
+            Ok(id) => store
+                .conn
+                .prepare_cached(
+                    &store.g("SELECT cover, rating FROM trex_series WHERE series_id = ?")?,
+                )?
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?,
+            Err(_) => None,
+        },
+        (_, Kind::Episode) => None,
+    };
+    Ok(row.is_some_and(|(poster, rating)| !poster.is_empty() && rating.is_none_or(|x| x < 9.9)))
+}
+
 async fn trakt_related_for_seed(
     store: &Store,
     clients: &Clients,
@@ -1264,11 +1296,16 @@ async fn trakt_related_for_seed(
     };
 
     let resolved = resolve(store, item.kind, &titles)?;
-    Ok(resolved
-        .into_iter()
-        .filter(|r| !(r.item.source == Source::Trex && r.pref >= 2))
-        .map(|r| r.item)
-        .collect())
+    let mut out = Vec::new();
+    for r in resolved {
+        if r.item.source == Source::Trex && r.pref >= 2 {
+            continue;
+        }
+        if resolved_meets_quality_floor(store, &r.item)? {
+            out.push(r.item);
+        }
+    }
+    Ok(out)
 }
 
 fn local_genre_fallback(
