@@ -99,6 +99,7 @@ pub mod art;
 pub mod catalogue;
 pub mod clients;
 pub mod config;
+pub mod discover;
 pub mod epg;
 pub mod import;
 pub mod mask;
