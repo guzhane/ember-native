@@ -566,3 +566,327 @@ async fn trex_trending_buffers_up_to_40_and_demotes_7_day_cooldown() {
     assert!(!demoted[..10].contains(&ItemRef::trex(Kind::Movie, "3002")));
     assert!(!demoted[..10].contains(&ItemRef::trex(Kind::Movie, "3003")));
 }
+
+#[test]
+fn daily_picks_quality_floor_interleave_and_cooldown() {
+    let mut s = Store::open_in_memory().unwrap();
+
+    // Jellyfin items: valid movie (also shares tmdb with a Trex movie), valid show,
+    // low-rated, bogus >= 9.9, and poster-less.
+    s.replace_jellyfin_library(
+        &[
+            JellyfinItemRow {
+                id: "jf_dup".into(),
+                kind: "movie".into(),
+                title: "Shared Masterpiece".into(),
+                sort_name: "Shared Masterpiece".into(),
+                year: Some(2020),
+                tmdb: Some("777001".into()),
+                rating: Some(8.2),
+                poster: "https://img/jf_dup.jpg".into(),
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_show".into(),
+                kind: "show".into(),
+                title: "JF Great Show".into(),
+                sort_name: "JF Great Show".into(),
+                year: Some(2021),
+                tmdb: Some("777002".into()),
+                rating: Some(8.4),
+                poster: "https://img/jf_show.jpg".into(),
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_low".into(),
+                kind: "movie".into(),
+                title: "JF Low".into(),
+                sort_name: "JF Low".into(),
+                year: Some(2020),
+                tmdb: Some("777003".into()),
+                rating: Some(5.0),
+                poster: "https://img/jf_low.jpg".into(),
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_bogus".into(),
+                kind: "movie".into(),
+                title: "JF Bogus".into(),
+                sort_name: "JF Bogus".into(),
+                year: Some(2020),
+                tmdb: Some("777004".into()),
+                rating: Some(10.0),
+                poster: "https://img/jf_bogus.jpg".into(),
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_noposter".into(),
+                kind: "movie".into(),
+                title: "JF No Poster".into(),
+                sort_name: "JF No Poster".into(),
+                year: Some(2020),
+                tmdb: Some("777005".into()),
+                rating: Some(8.1),
+                poster: String::new(),
+                ..Default::default()
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+
+    let mut cat = TrexCatalogue::default();
+    // Duplicate of jf_dup (same tmdb "777001"): Jellyfin copy must win.
+    cat.movies.push(TrexMovieRow {
+        stream_id: 9001,
+        title: "Shared Masterpiece".into(),
+        norm: "shared masterpiece".into(),
+        mkey: "shared masterpiece".into(),
+        year: Some(2020),
+        tmdb: Some("777001".into()),
+        rating: Some(8.2),
+        icon: "https://img/tx_dup.jpg".into(),
+        pref: 0,
+        ..Default::default()
+    });
+    // Excluded Trex movies: CAM, low rating, bogus rating, missing poster.
+    cat.movies.push(TrexMovieRow {
+        stream_id: 9002,
+        title: "Trex CAM".into(),
+        norm: "trex cam".into(),
+        mkey: "trex cam".into(),
+        year: Some(2024),
+        tmdb: Some("777010".into()),
+        rating: Some(8.0),
+        icon: "https://img/tx_cam.jpg".into(),
+        pref: 2,
+        ..Default::default()
+    });
+    cat.movies.push(TrexMovieRow {
+        stream_id: 9003,
+        title: "Trex Low".into(),
+        norm: "trex low".into(),
+        mkey: "trex low".into(),
+        year: Some(2022),
+        tmdb: Some("777011".into()),
+        rating: Some(5.0),
+        icon: "https://img/tx_low.jpg".into(),
+        pref: 0,
+        ..Default::default()
+    });
+    cat.movies.push(TrexMovieRow {
+        stream_id: 9004,
+        title: "Trex Bogus".into(),
+        norm: "trex bogus".into(),
+        mkey: "trex bogus".into(),
+        year: Some(2022),
+        tmdb: Some("777012".into()),
+        rating: Some(9.9),
+        icon: "https://img/tx_bogus.jpg".into(),
+        pref: 0,
+        ..Default::default()
+    });
+    cat.movies.push(TrexMovieRow {
+        stream_id: 9005,
+        title: "Trex No Poster".into(),
+        norm: "trex no poster".into(),
+        mkey: "trex no poster".into(),
+        year: Some(2022),
+        tmdb: Some("777013".into()),
+        rating: Some(8.0),
+        icon: String::new(),
+        pref: 0,
+        ..Default::default()
+    });
+
+    // Valid Trex movies (24) and shows (24) with ratings 7.5..8.5.
+    for i in 1..=24 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 100 + i,
+            title: format!("Pick Movie {i}"),
+            norm: format!("pick movie {i}"),
+            mkey: format!("pick movie {i}"),
+            year: Some(2018 + (i % 6) as i32),
+            tmdb: Some(format!("{}", 810_000 + i)),
+            rating: Some(7.5 + (i % 10) as f64 * 0.1),
+            icon: format!("https://img/pm_{i}.jpg"),
+            pref: 0,
+            ..Default::default()
+        });
+        cat.series.push(TrexSeriesRow {
+            series_id: 200 + i,
+            title: format!("Pick Show {i}"),
+            norm: format!("pick show {i}"),
+            mkey: format!("pick show {i}"),
+            year: Some(2018 + (i % 6) as i32),
+            tmdb: Some(format!("{}", 820_000 + i)),
+            rating: Some(7.5 + (i % 10) as f64 * 0.1),
+            cover: format!("https://img/ps_{i}.jpg"),
+            pref: 0,
+            ..Default::default()
+        });
+    }
+    s.replace_trex_catalogue(&cat).unwrap();
+
+    // Exclude one valid item (e.g. Spotlight overlap).
+    let exclude = HashSet::from(["tmdb:810001".to_string()]);
+    let day1 = discover::daily_picks(&s, 100, &exclude).unwrap();
+    let day2 = discover::daily_picks(&s, 101, &exclude).unwrap();
+
+    assert_eq!(day1.len(), rows::ROW_BUF);
+    assert_eq!(day2.len(), rows::ROW_BUF);
+    assert_ne!(day1, day2, "daily_picks order must change across days");
+
+    // Excluded items never appear.
+    let bad = [
+        ItemRef::jf(Kind::Movie, "jf_low"),
+        ItemRef::jf(Kind::Movie, "jf_bogus"),
+        ItemRef::jf(Kind::Movie, "jf_noposter"),
+        ItemRef::trex(Kind::Movie, "9001"),
+        ItemRef::trex(Kind::Movie, "9002"),
+        ItemRef::trex(Kind::Movie, "9003"),
+        ItemRef::trex(Kind::Movie, "9004"),
+        ItemRef::trex(Kind::Movie, "9005"),
+        ItemRef::trex(Kind::Movie, "101"),
+    ];
+    for b in &bad {
+        assert!(!day1.contains(b), "excluded item {b:?} appeared in daily_picks");
+    }
+
+    // Movies and shows alternate 1:1.
+    for [a, b] in day1.as_chunks::<2>().0 {
+        assert_ne!(a.kind, b.kind, "movies and shows should alternate");
+    }
+
+    // When jf_dup appears across a couple days or directly, Trex 9001 never appears.
+    // Put top items from day1 into 21-day discovery cooldown; they should be pushed behind fresh items.
+    let shown_keys: Vec<String> = day1[..10]
+        .iter()
+        .map(|it| discover::item_keys(&s, it).0)
+        .collect();
+    s.record_impressions(100, 0, "discovery", &shown_keys)
+        .unwrap();
+    let day101 = discover::daily_picks(&s, 101, &exclude).unwrap();
+    let top_keys_101: HashSet<String> = day101[..10]
+        .iter()
+        .map(|it| discover::item_keys(&s, it).0)
+        .collect();
+    for k in &shown_keys {
+        assert!(
+            !top_keys_101.contains(k),
+            "cooled-down item {k} should be pushed behind fresh items"
+        );
+    }
+
+    // Exhausted pool: put ALL valid items into cooldown; give tmdb:777001 the oldest day (82)
+    // and all others day 95..100 so jf_dup must backfill at position 0 (verifying both
+    // Jellyfin-over-Trex preference and oldest-first backfill).
+    s.record_impressions(82, 0, "discovery", &["tmdb:777001".to_string()])
+        .unwrap();
+    let mut newer_keys = vec!["tmdb:777002".to_string()];
+    for i in 2..=24 {
+        newer_keys.push(format!("tmdb:{}", 810_000 + i));
+    }
+    for i in 1..=24 {
+        newer_keys.push(format!("tmdb:{}", 820_000 + i));
+    }
+    s.record_impressions(95, 0, "discovery", &newer_keys)
+        .unwrap();
+    let backfill = discover::daily_picks(&s, 102, &exclude).unwrap();
+    assert_eq!(backfill.len(), rows::ROW_BUF);
+    assert_eq!(backfill[0], ItemRef::jf(Kind::Movie, "jf_dup"));
+    assert!(!backfill.contains(&ItemRef::trex(Kind::Movie, "9001")));
+}
+
+#[test]
+fn daily_theme_rotates_themes_and_skips_recent_and_thin_themes() {
+    // Tiny store: no theme reaches 8 items -> None.
+    let mut tiny = Store::open_in_memory().unwrap();
+    let mut tiny_cat = TrexCatalogue::default();
+    tiny_cat.categories.push((
+        "movie".into(),
+        "cat_thr".into(),
+        "Thriller".into(),
+        "Thriller".into(),
+    ));
+    for i in 1..=5 {
+        tiny_cat.movies.push(TrexMovieRow {
+            stream_id: i,
+            title: format!("Thin {i}"),
+            norm: format!("thin {i}"),
+            mkey: format!("thin {i}"),
+            year: Some(1995),
+            tmdb: Some(format!("{}", 1000 + i)),
+            rating: Some(6.9),
+            icon: format!("https://img/thin_{i}.jpg"),
+            pref: 0,
+            categories: vec!["cat_thr".into()],
+            ..Default::default()
+        });
+    }
+    tiny.replace_trex_catalogue(&tiny_cat).unwrap();
+    assert_eq!(
+        discover::daily_theme(&tiny, 100, &HashSet::new()).unwrap(),
+        None
+    );
+
+    // Rich store: 10 items matching "90s_thrillers" and 18 items matching "2000s_scifi".
+    let mut s = Store::open_in_memory().unwrap();
+    let mut cat = TrexCatalogue {
+        categories: vec![
+            ("movie".into(), "c_thr".into(), "Thriller".into(), "Thriller".into()),
+            ("movie".into(), "c_sci".into(), "Sci-Fi".into(), "Sci-Fi".into()),
+        ],
+        ..Default::default()
+    };
+    for i in 1..=10 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 100 + i,
+            title: format!("Ninety Thriller {i}"),
+            norm: format!("ninety thriller {i}"),
+            mkey: format!("ninety thriller {i}"),
+            year: Some(1994),
+            tmdb: Some(format!("{}", 90_000 + i)),
+            rating: Some(6.9),
+            icon: format!("https://img/t90_{i}.jpg"),
+            pref: 0,
+            categories: vec!["c_thr".into()],
+            ..Default::default()
+        });
+    }
+    for i in 1..=18 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 200 + i,
+            title: format!("TwoK SciFi {i}"),
+            norm: format!("twok scifi {i}"),
+            mkey: format!("twok scifi {i}"),
+            year: Some(2005),
+            tmdb: Some(format!("{}", 20_000 + i)),
+            rating: Some(6.9),
+            icon: format!("https://img/sf_{i}.jpg"),
+            pref: 0,
+            categories: vec!["c_sci".into()],
+            ..Default::default()
+        });
+    }
+    s.replace_trex_catalogue(&cat).unwrap();
+
+    let exclude = HashSet::from(["tmdb:20001".to_string(), "tmdb:90001".to_string()]);
+    let (id1, title1, items1) = discover::daily_theme(&s, 100, &exclude)
+        .unwrap()
+        .expect("should pick a theme");
+    assert!(items1.len() >= 8);
+    assert!(!title1.is_empty());
+    assert!(!items1.contains(&ItemRef::trex(Kind::Movie, "201")));
+    assert!(!items1.contains(&ItemRef::trex(Kind::Movie, "101")));
+
+    // Record the winning theme on day 100; on day 101 daily_theme must pick the other theme.
+    s.record_theme(100, &id1).unwrap();
+    let (id2, _title2, items2) = discover::daily_theme(&s, 101, &exclude)
+        .unwrap()
+        .expect("should pick the non-recent theme");
+    assert_ne!(id2, id1);
+    assert!(items2.len() >= 8);
+    assert!(!items2.contains(&ItemRef::trex(Kind::Movie, "201")));
+    assert!(!items2.contains(&ItemRef::trex(Kind::Movie, "101")));
+}

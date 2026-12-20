@@ -1,10 +1,249 @@
 //! Canonical title keys, deterministic daily hashing, and discovery helpers.
 
 use crate::model::{ItemRef, Kind, Source};
-use crate::store::Store;
+use crate::rows::{apply_cooldown, ROW_BUF};
+use crate::store::{Result, Store};
 use crate::text::match_key;
-use rusqlite::OptionalExtension;
-use std::collections::HashSet;
+use rusqlite::{types::Value, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+
+/// Cooldown window (days) before a title or theme reappears in daily discovery rows.
+pub const DISCOVERY_COOLDOWN_DAYS: i64 = 21;
+
+const THEME_MIN_IDEAL: usize = 16;
+const THEME_MIN_FALLBACK: usize = 8;
+
+/// A curated theme specification for [`daily_theme`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemeSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub kind: Option<Kind>,
+    pub genre_terms: &'static [&'static str],
+    pub year_min: Option<i32>,
+    pub year_max: Option<i32>,
+    pub min_rating: f64,
+}
+
+/// Curated deck of 24 rotating themes spanning genres and eras.
+pub const THEME_DECK: &[ThemeSpec] = &[
+    ThemeSpec {
+        id: "90s_thrillers",
+        title: "90s Thrillers",
+        kind: Some(Kind::Movie),
+        genre_terms: &["thriller"],
+        year_min: Some(1990),
+        year_max: Some(1999),
+        min_rating: 6.8,
+    },
+    ThemeSpec {
+        id: "2000s_scifi",
+        title: "2000s Sci-Fi",
+        kind: None,
+        genre_terms: &["sci-fi", "science fiction"],
+        year_min: Some(2000),
+        year_max: Some(2009),
+        min_rating: 6.8,
+    },
+    ThemeSpec {
+        id: "acclaimed_dramas",
+        title: "Acclaimed Dramas",
+        kind: None,
+        genre_terms: &["drama"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.5,
+    },
+    ThemeSpec {
+        id: "modern_crime",
+        title: "Modern Crime",
+        kind: None,
+        genre_terms: &["crime"],
+        year_min: Some(2015),
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "classic_comedies",
+        title: "Classic Comedies",
+        kind: Some(Kind::Movie),
+        genre_terms: &["comedy"],
+        year_min: None,
+        year_max: Some(2005),
+        min_rating: 6.8,
+    },
+    ThemeSpec {
+        id: "action_adventure",
+        title: "Action & Adventure",
+        kind: None,
+        genre_terms: &["action", "adventure"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "late_night_horror",
+        title: "Late-Night Horror",
+        kind: None,
+        genre_terms: &["horror"],
+        year_min: None,
+        year_max: None,
+        min_rating: 6.5,
+    },
+    ThemeSpec {
+        id: "animated_gems",
+        title: "Animated Gems",
+        kind: None,
+        genre_terms: &["animation", "animated", "anime"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "docs_true_crime",
+        title: "Documentaries & True Crime",
+        kind: None,
+        genre_terms: &["documentary", "true crime"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "mystery_suspense",
+        title: "Mystery & Suspense",
+        kind: None,
+        genre_terms: &["mystery", "suspense", "thriller"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "80s_classics",
+        title: "80s Classics",
+        kind: None,
+        genre_terms: &[],
+        year_min: Some(1980),
+        year_max: Some(1989),
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "fantasy_worlds",
+        title: "Fantasy Worlds",
+        kind: None,
+        genre_terms: &["fantasy"],
+        year_min: None,
+        year_max: None,
+        min_rating: 6.8,
+    },
+    ThemeSpec {
+        id: "war_history",
+        title: "War & History",
+        kind: None,
+        genre_terms: &["war", "history"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "scifi_series",
+        title: "Sci-Fi Series",
+        kind: Some(Kind::Show),
+        genre_terms: &["sci-fi", "science fiction"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "bingeable_thrillers",
+        title: "Bingeable Thrillers",
+        kind: Some(Kind::Show),
+        genre_terms: &["thriller", "crime", "mystery"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.2,
+    },
+    ThemeSpec {
+        id: "family_movie_night",
+        title: "Family Movie Night",
+        kind: Some(Kind::Movie),
+        genre_terms: &["family", "animation"],
+        year_min: None,
+        year_max: None,
+        min_rating: 6.8,
+    },
+    ThemeSpec {
+        id: "feel_good_comedies",
+        title: "Feel-Good Comedies",
+        kind: None,
+        genre_terms: &["comedy"],
+        year_min: Some(2006),
+        year_max: None,
+        min_rating: 6.8,
+    },
+    ThemeSpec {
+        id: "modern_scifi",
+        title: "Modern Sci-Fi",
+        kind: None,
+        genre_terms: &["sci-fi", "science fiction"],
+        year_min: Some(2015),
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "critically_acclaimed",
+        title: "Critically Acclaimed",
+        kind: None,
+        genre_terms: &[],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.8,
+    },
+    ThemeSpec {
+        id: "2010s_hidden_gems",
+        title: "2010s Hidden Gems",
+        kind: None,
+        genre_terms: &[],
+        year_min: Some(2010),
+        year_max: Some(2019),
+        min_rating: 7.2,
+    },
+    ThemeSpec {
+        id: "crime_heist",
+        title: "Crime & Heist",
+        kind: None,
+        genre_terms: &["crime"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "drama_series",
+        title: "Drama Series",
+        kind: Some(Kind::Show),
+        genre_terms: &["drama"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.3,
+    },
+    ThemeSpec {
+        id: "comedy_series",
+        title: "Comedy Series",
+        kind: Some(Kind::Show),
+        genre_terms: &["comedy"],
+        year_min: None,
+        year_max: None,
+        min_rating: 7.0,
+    },
+    ThemeSpec {
+        id: "classic_cinema",
+        title: "Classic Cinema",
+        kind: Some(Kind::Movie),
+        genre_terms: &[],
+        year_min: None,
+        year_max: Some(1989),
+        min_rating: 7.4,
+    },
+];
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -193,6 +432,484 @@ pub fn item_keys(store: &Store, item: &ItemRef) -> (String, HashSet<String>) {
             (ref_key, set)
         }
     }
+}
+
+struct PickCand {
+    item: ItemRef,
+    tkey: String,
+    played_default: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cand(
+    out: &mut Vec<PickCand>,
+    seen_tkeys: &mut HashSet<String>,
+    exclude_tkeys: &HashSet<String>,
+    item: ItemRef,
+    tmdb: Option<&str>,
+    imdb: Option<&str>,
+    mkey: &str,
+    year: Option<i32>,
+    title: &str,
+    played_default: bool,
+) {
+    let mk = if mkey.is_empty() && !title.is_empty() {
+        match_key(title)
+    } else {
+        mkey.to_string()
+    };
+    let (tkey, all_keys) = keys_for_meta(&item, tmdb, imdb, &mk, year);
+    if !seen_tkeys.insert(tkey.clone()) {
+        return;
+    }
+    if !all_keys.is_disjoint(exclude_tkeys) {
+        return;
+    }
+    out.push(PickCand {
+        item,
+        tkey,
+        played_default,
+    });
+}
+
+fn interleave_picks(movies: Vec<PickCand>, shows: Vec<PickCand>) -> Vec<PickCand> {
+    let mut out = Vec::with_capacity(movies.len() + shows.len());
+    let (mut mi, mut si) = (movies.into_iter(), shows.into_iter());
+    loop {
+        let (m, s) = (mi.next(), si.next());
+        if m.is_none() && s.is_none() {
+            break;
+        }
+        if let Some(m) = m {
+            out.push(m);
+        }
+        if let Some(s) = s {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Curated daily picks across Jellyfin and Trex (rating >= 7.0 and < 9.9, non-CAM, poster
+/// required), preferring Jellyfin over Trex on canonical key collisions, sorted by
+/// `(played_default, day_hash(day, 1, tkey))`, demoted by 21-day `discovery` cooldown,
+/// interleaved 1:1 between movies and shows, and capped at [`ROW_BUF`].
+pub fn daily_picks(
+    store: &Store,
+    day: i64,
+    exclude_tkeys: &HashSet<String>,
+) -> Result<Vec<ItemRef>> {
+    let mut seen_tkeys = HashSet::new();
+    let mut cands = Vec::new();
+
+    {
+        let mut st = store.conn.prepare(
+            "SELECT id, kind, title, mkey, year, tmdb, imdb,
+                    (played != 0 OR position_secs > 0
+                     OR EXISTS (SELECT 1 FROM jellyfin_episodes e
+                                WHERE e.series_id=i.id AND (e.played=1 OR e.position_secs>0))) AS seen
+             FROM jellyfin_items i
+             WHERE kind IN ('movie', 'show')
+               AND poster != ''
+               AND (rating IS NULL OR (rating >= 7.0 AND rating < 9.9))",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i32>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, bool>(7)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, kind_s, title, mkey, year, tmdb, imdb, played) = r?;
+            let kind = if kind_s == "show" {
+                Kind::Show
+            } else {
+                Kind::Movie
+            };
+            push_cand(
+                &mut cands,
+                &mut seen_tkeys,
+                exclude_tkeys,
+                ItemRef::jf(kind, id),
+                tmdb.as_deref(),
+                imdb.as_deref(),
+                &mkey,
+                year,
+                &title,
+                played,
+            );
+        }
+    }
+
+    {
+        let mut st = store.conn.prepare(&store.g(
+            "SELECT stream_id, title, mkey, year, tmdb
+             FROM trex_movies
+             WHERE canon = 1 AND pref < 2 AND icon != '' AND rating >= 7.0 AND rating < 9.9",
+        )?)?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i32>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, title, mkey, year, tmdb) = r?;
+            push_cand(
+                &mut cands,
+                &mut seen_tkeys,
+                exclude_tkeys,
+                ItemRef::trex(Kind::Movie, id.to_string()),
+                tmdb.as_deref(),
+                None,
+                &mkey,
+                year,
+                &title,
+                false,
+            );
+        }
+    }
+
+    {
+        let mut st = store.conn.prepare(&store.g(
+            "SELECT series_id, title, mkey, year, tmdb
+             FROM trex_series
+             WHERE canon = 1 AND pref < 2 AND cover != '' AND rating >= 7.0 AND rating < 9.9",
+        )?)?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i32>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, title, mkey, year, tmdb) = r?;
+            push_cand(
+                &mut cands,
+                &mut seen_tkeys,
+                exclude_tkeys,
+                ItemRef::trex(Kind::Show, id.to_string()),
+                tmdb.as_deref(),
+                None,
+                &mkey,
+                year,
+                &title,
+                false,
+            );
+        }
+    }
+
+    let last_seen =
+        store.last_impression_days(&[0], &["discovery"], day - DISCOVERY_COOLDOWN_DAYS, day)?;
+
+    let mut movies = Vec::new();
+    let mut shows = Vec::new();
+    for c in cands {
+        if c.item.kind == Kind::Show {
+            shows.push(c);
+        } else {
+            movies.push(c);
+        }
+    }
+    movies.sort_by_key(|c| (c.played_default, day_hash(day, 1, &c.tkey)));
+    shows.sort_by_key(|c| (c.played_default, day_hash(day, 1, &c.tkey)));
+
+    let (mut fresh_unwatched_m, mut fresh_watched_m, mut cooled_m) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for c in movies {
+        if last_seen.contains_key(&c.tkey) {
+            cooled_m.push(c);
+        } else if c.played_default {
+            fresh_watched_m.push(c);
+        } else {
+            fresh_unwatched_m.push(c);
+        }
+    }
+    let (mut fresh_unwatched_s, mut fresh_watched_s, mut cooled_s) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for c in shows {
+        if last_seen.contains_key(&c.tkey) {
+            cooled_s.push(c);
+        } else if c.played_default {
+            fresh_watched_s.push(c);
+        } else {
+            fresh_unwatched_s.push(c);
+        }
+    }
+
+    let mut ordered = interleave_picks(fresh_unwatched_m, fresh_unwatched_s);
+    ordered.extend(interleave_picks(fresh_watched_m, fresh_watched_s));
+    let cooled = apply_cooldown(
+        interleave_picks(cooled_m, cooled_s),
+        &last_seen,
+        |c| c.tkey.clone(),
+    );
+    ordered.extend(cooled);
+    ordered.truncate(ROW_BUF);
+    Ok(ordered.into_iter().map(|c| c.item).collect())
+}
+
+fn append_term_ors(sql: &mut String, args: &mut Vec<Value>, expr: &str, terms: &[&str]) {
+    sql.push('(');
+    for (idx, term) in terms.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(" OR ");
+        }
+        sql.push_str("INSTR(LOWER(");
+        sql.push_str(expr);
+        sql.push_str("), ?) > 0");
+        args.push(Value::Text(term.to_ascii_lowercase()));
+    }
+    sql.push(')');
+}
+
+fn append_year_bounds(
+    sql: &mut String,
+    args: &mut Vec<Value>,
+    col: &str,
+    year_min: Option<i32>,
+    year_max: Option<i32>,
+) {
+    if let Some(ymin) = year_min {
+        sql.push_str(" AND ");
+        sql.push_str(col);
+        sql.push_str(" >= ?");
+        args.push(Value::Integer(i64::from(ymin)));
+    }
+    if let Some(ymax) = year_max {
+        sql.push_str(" AND ");
+        sql.push_str(col);
+        sql.push_str(" <= ?");
+        args.push(Value::Integer(i64::from(ymax)));
+    }
+}
+
+fn query_theme_items(
+    store: &Store,
+    theme: &ThemeSpec,
+    day: i64,
+    exclude_tkeys: &HashSet<String>,
+    last_seen: &HashMap<String, i64>,
+) -> Result<Vec<ItemRef>> {
+    if theme.kind == Some(Kind::Episode) {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_tkeys = HashSet::new();
+    let mut cands = Vec::new();
+
+    // Jellyfin items
+    {
+        let mut sql = String::from(
+            "SELECT i.id, i.kind, i.title, i.mkey, i.year, i.tmdb, i.imdb
+             FROM jellyfin_items i
+             WHERE i.poster != '' AND i.rating >= ? AND i.rating < 9.9",
+        );
+        let mut args = vec![Value::Real(theme.min_rating)];
+        match theme.kind {
+            Some(Kind::Movie) => sql.push_str(" AND i.kind = 'movie'"),
+            Some(Kind::Show) => sql.push_str(" AND i.kind = 'show'"),
+            _ => sql.push_str(" AND i.kind IN ('movie', 'show')"),
+        }
+        append_year_bounds(&mut sql, &mut args, "i.year", theme.year_min, theme.year_max);
+        if !theme.genre_terms.is_empty() {
+            sql.push_str(" AND ");
+            append_term_ors(&mut sql, &mut args, "i.genres", theme.genre_terms);
+        }
+        let mut st = store.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i32>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, kind_s, title, mkey, year, tmdb, imdb) = r?;
+            let kind = if kind_s == "show" {
+                Kind::Show
+            } else {
+                Kind::Movie
+            };
+            push_cand(
+                &mut cands,
+                &mut seen_tkeys,
+                exclude_tkeys,
+                ItemRef::jf(kind, id),
+                tmdb.as_deref(),
+                imdb.as_deref(),
+                &mkey,
+                year,
+                &title,
+                false,
+            );
+        }
+    }
+
+    // Trex movies
+    if matches!(theme.kind, None | Some(Kind::Movie)) {
+        let mut sql = String::from(
+            "SELECT m.stream_id, m.title, m.mkey, m.year, m.tmdb
+             FROM trex_movies m
+             WHERE m.canon = 1 AND m.pref < 2 AND m.icon != '' AND m.rating >= ? AND m.rating < 9.9",
+        );
+        let mut args = vec![Value::Real(theme.min_rating)];
+        append_year_bounds(&mut sql, &mut args, "m.year", theme.year_min, theme.year_max);
+        if !theme.genre_terms.is_empty() {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM trex_movie_cat mc
+                              JOIN trex_categories c ON c.kind = 'movie' AND c.id = mc.cat_id
+                              WHERE mc.stream_id = m.stream_id AND ",
+            );
+            append_term_ors(&mut sql, &mut args, "c.name", theme.genre_terms);
+            sql.push(')');
+        }
+        let mut st = store.conn.prepare(&store.g(&sql)?)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i32>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, title, mkey, year, tmdb) = r?;
+            push_cand(
+                &mut cands,
+                &mut seen_tkeys,
+                exclude_tkeys,
+                ItemRef::trex(Kind::Movie, id.to_string()),
+                tmdb.as_deref(),
+                None,
+                &mkey,
+                year,
+                &title,
+                false,
+            );
+        }
+    }
+
+    // Trex shows
+    if matches!(theme.kind, None | Some(Kind::Show)) {
+        let mut sql = String::from(
+            "SELECT s.series_id, s.title, s.mkey, s.year, s.tmdb
+             FROM trex_series s
+             WHERE s.canon = 1 AND s.pref < 2 AND s.cover != '' AND s.rating >= ? AND s.rating < 9.9",
+        );
+        let mut args = vec![Value::Real(theme.min_rating)];
+        append_year_bounds(&mut sql, &mut args, "s.year", theme.year_min, theme.year_max);
+        if !theme.genre_terms.is_empty() {
+            sql.push_str(" AND (");
+            append_term_ors(&mut sql, &mut args, "s.genre", theme.genre_terms);
+            sql.push_str(
+                " OR EXISTS (SELECT 1 FROM trex_series_cat sc
+                              JOIN trex_categories c ON c.kind = 'show' AND c.id = sc.cat_id
+                              WHERE sc.series_id = s.series_id AND ",
+            );
+            append_term_ors(&mut sql, &mut args, "c.name", theme.genre_terms);
+            sql.push_str("))");
+        }
+        let mut st = store.conn.prepare(&store.g(&sql)?)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i32>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, title, mkey, year, tmdb) = r?;
+            push_cand(
+                &mut cands,
+                &mut seen_tkeys,
+                exclude_tkeys,
+                ItemRef::trex(Kind::Show, id.to_string()),
+                tmdb.as_deref(),
+                None,
+                &mkey,
+                year,
+                &title,
+                false,
+            );
+        }
+    }
+
+    cands.sort_by_key(|c| day_hash(day, 3, &c.tkey));
+    let mut cands = apply_cooldown(cands, last_seen, |c| c.tkey.clone());
+    cands.truncate(ROW_BUF);
+    Ok(cands.into_iter().map(|c| c.item).collect())
+}
+
+fn pick_theme_from_list(
+    store: &Store,
+    themes: &[&ThemeSpec],
+    day: i64,
+    exclude_tkeys: &HashSet<String>,
+    last_seen: &HashMap<String, i64>,
+) -> Result<Option<(String, String, Vec<ItemRef>)>> {
+    let mut best: Option<(&ThemeSpec, Vec<ItemRef>)> = None;
+    for &theme in themes {
+        let items = query_theme_items(store, theme, day, exclude_tkeys, last_seen)?;
+        if items.len() >= THEME_MIN_IDEAL {
+            return Ok(Some((
+                theme.id.to_string(),
+                theme.title.to_string(),
+                items,
+            )));
+        }
+        if items.len() >= THEME_MIN_FALLBACK
+            && best.as_ref().is_none_or(|(_, b)| items.len() > b.len())
+        {
+            best = Some((theme, items));
+        }
+    }
+    Ok(best.map(|(t, items)| (t.id.to_string(), t.title.to_string(), items)))
+}
+
+/// Selects today's rotating theme from [`THEME_DECK`], skipping themes recorded within the
+/// past [`DISCOVERY_COOLDOWN_DAYS`] days when possible, and returning up to [`ROW_BUF`]
+/// matching items (requiring at least 8 items, preferring >= 16).
+pub fn daily_theme(
+    store: &Store,
+    day: i64,
+    exclude_tkeys: &HashSet<String>,
+) -> Result<Option<(String, String, Vec<ItemRef>)>> {
+    let recent = store.recent_themes(day - DISCOVERY_COOLDOWN_DAYS, day)?;
+    let last_seen =
+        store.last_impression_days(&[0], &["discovery"], day - DISCOVERY_COOLDOWN_DAYS, day)?;
+
+    let mut ordered: Vec<&ThemeSpec> = THEME_DECK.iter().collect();
+    ordered.sort_by_key(|t| (recent.contains(t.id), day_hash(day, 2, t.id)));
+
+    let (non_recent, recent_list): (Vec<&ThemeSpec>, Vec<&ThemeSpec>) =
+        ordered.into_iter().partition(|t| !recent.contains(t.id));
+
+    if let Some(found) =
+        pick_theme_from_list(store, &non_recent, day, exclude_tkeys, &last_seen)?
+    {
+        return Ok(Some(found));
+    }
+    pick_theme_from_list(store, &recent_list, day, exclude_tkeys, &last_seen)
 }
 
 #[cfg(test)]
