@@ -615,12 +615,20 @@ impl Store {
 
     // ------------------------------------------------------------------ home
 
-    /// Everything on Home: Spotlight, then the rows in the Kodi skin's order: My List,
-    /// Continue watching, Trending movies, Trending shows, New movies, New shows (the
-    /// nightly rows, Trex titles, at most 16 in whole rows of 8). Empty rows are left out.
-    /// Row ids: `my_list`, `continue`, `trex_movie_trend`, `trex_show_trend`,
-    /// `trex_movie_new`, `trex_show_new`; the `_trend` rows are ranked (#1, #2, …).
+    /// Everything on Home: Spotlight, then My List, Continue watching, Daily Picks, Today's
+    /// Theme, Picked for Profile, Trending movies, Trending shows, New movies, New shows.
+    /// Computed rows are filtered per profile against [`Store::profile_watched_keys`],
+    /// cross-row deduplicated, and trimmed to whole rows of 8 (at most 16). Empty rows are
+    /// left out.
     pub fn home(&self, profile: ProfileId) -> Result<Home> {
+        let watched = self.profile_watched_keys(profile)?;
+        let spotlight = self.spotlight_with_watched(&watched)?;
+        let mut shown_tkeys = HashSet::new();
+        for s in &spotlight {
+            let (_, keys) = crate::discover::item_keys(self, &s.item);
+            shown_tkeys.extend(keys);
+        }
+
         let mut rows = Vec::new();
         let ml = self.my_list(profile)?;
         if !ml.is_empty() {
@@ -640,13 +648,59 @@ impl Store {
                 items: cw,
             });
         }
+
+        let dp_refs = self.home_row("daily_picks")?;
+        let dp_items = self.filter_home_row(profile, &dp_refs, &watched, &mut shown_tkeys)?;
+        if !dp_items.is_empty() {
+            rows.push(Row {
+                id: "daily_picks",
+                title: "Daily Picks".into(),
+                kind: RowKind::Poster,
+                items: dp_items,
+            });
+        }
+
+        let dt_refs = self.home_row("daily_theme")?;
+        let dt_items = self.filter_home_row(profile, &dt_refs, &watched, &mut shown_tkeys)?;
+        if !dt_items.is_empty() {
+            let title = self
+                .meta("daily_theme_title")?
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Today's Theme".into());
+            rows.push(Row {
+                id: "daily_theme",
+                title,
+                kind: RowKind::Poster,
+                items: dt_items,
+            });
+        }
+
+        let pp_refs = self.profile_home_row(profile, "profile_picks")?;
+        let pp_items = self.filter_home_row(profile, &pp_refs, &watched, &mut shown_tkeys)?;
+        if !pp_items.is_empty() {
+            let profile_name = self
+                .profile(profile)?
+                .map(|p| p.name)
+                .unwrap_or_else(|| "You".into());
+            rows.push(Row {
+                id: "profile_picks",
+                title: format!("Picked for {profile_name}"),
+                kind: RowKind::Poster,
+                items: pp_items,
+            });
+        }
+
         for (id, kind, title) in [
             ("trex_movie_trend", Kind::Movie, "Trending movies"),
             ("trex_show_trend", Kind::Show, "Trending shows"),
             ("trex_movie_new", Kind::Movie, "New movies"),
             ("trex_show_new", Kind::Show, "New shows"),
         ] {
-            let items = self.trex_row(profile, id, kind)?;
+            let mut refs = self.home_row(id)?;
+            if refs.is_empty() && id.ends_with("_new") {
+                refs = self.trex_newest(kind, crate::rows::ROW_BUF)?;
+            }
+            let items = self.filter_home_row(profile, &refs, &watched, &mut shown_tkeys)?;
             if !items.is_empty() {
                 rows.push(Row {
                     id,
@@ -656,15 +710,55 @@ impl Store {
                 });
             }
         }
-        Ok(Home {
-            spotlight: self.spotlight()?,
-            rows,
-        })
+        Ok(Home { spotlight, rows })
     }
 
-    /// Poster cards of a computed Trex row (`trex_{movie,show}_{new,trend}`); the New rows
-    /// fall back to the newest titles before the first sync has computed them.
-    fn trex_row(&self, profile: ProfileId, row: &str, kind: Kind) -> Result<Vec<Card>> {
+    fn filter_home_row(
+        &self,
+        profile: ProfileId,
+        raw_refs: &[ItemRef],
+        watched: &HashSet<String>,
+        shown_tkeys: &mut HashSet<String>,
+    ) -> Result<Vec<Card>> {
+        if raw_refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut row_keys = HashSet::new();
+        let mut surviving: Vec<(Card, HashSet<String>)> = Vec::new();
+        for r in raw_refs {
+            let (_, keys) = crate::discover::item_keys(self, r);
+            if !keys.is_disjoint(watched)
+                || !keys.is_disjoint(shown_tkeys)
+                || !keys.is_disjoint(&row_keys)
+            {
+                continue;
+            }
+            if let Some(mut c) = self.card(profile, r)? {
+                c.image = self.art(&wall_poster(&c.image));
+                row_keys.extend(keys.iter().cloned());
+                surviving.push((c, keys));
+                if surviving.len() >= ROW_MAX {
+                    break;
+                }
+            }
+        }
+        if surviving.len() >= 8 {
+            let n = surviving.len().min(ROW_MAX);
+            surviving.truncate(n - n % 8);
+        } else if raw_refs.len() >= 8 {
+            return Ok(Vec::new());
+        }
+        let mut cards = Vec::with_capacity(surviving.len());
+        for (c, keys) in surviving {
+            shown_tkeys.extend(keys);
+            cards.push(c);
+        }
+        Ok(cards)
+    }
+
+    /// Unfiltered poster cards of a computed Trex row (`trex_{movie,show}_{new,trend}`) for
+    /// Trex browse; caps at [`ROW_MAX`] using [`crate::rows::trim8`] when `>= 8`.
+    fn trex_browse_row(&self, profile: ProfileId, row: &str, kind: Kind) -> Result<Vec<Card>> {
         let mut refs = self.home_row(row)?;
         if refs.is_empty() && row.ends_with("_new") {
             refs = self.trex_newest(kind, ROW_MAX)?;
@@ -676,14 +770,25 @@ impl Store {
                 items.push(c);
             }
         }
-        Ok(items)
+        if items.len() >= 8 {
+            Ok(crate::rows::trim8(items))
+        } else if refs.len() < 8 {
+            Ok(items)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
-    /// Spotlight slides (computed by sync from Trakt weekly most-watched, matched to Jellyfin
-    /// first, else Trex). The same for every profile: slides carry no watch state.
-    pub fn spotlight(&self) -> Result<Vec<Spot>> {
+    fn spotlight_with_watched(&self, watched: &HashSet<String>) -> Result<Vec<Spot>> {
         let mut out = Vec::new();
         for item in self.home_row("spotlight")? {
+            if out.len() >= crate::rows::SPOT_N {
+                break;
+            }
+            let (_, keys) = crate::discover::item_keys(self, &item);
+            if !keys.is_disjoint(watched) {
+                continue;
+            }
             if let Some(d) = self.details(ProfileId::DEFAULT, &item)? {
                 out.push(Spot {
                     item,
@@ -698,6 +803,20 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Spotlight slides for `profile` (computed by sync from Trakt trending/weekly and
+    /// Jellyfin additions), filtered against `profile`'s watched titles and capped at
+    /// [`crate::rows::SPOT_N`].
+    pub fn spotlight_for(&self, profile: ProfileId) -> Result<Vec<Spot>> {
+        let watched = self.profile_watched_keys(profile)?;
+        self.spotlight_with_watched(&watched)
+    }
+
+    /// Spotlight slides for [`ProfileId::DEFAULT`] (backwards-compatible wrapper around
+    /// [`Store::spotlight_for`]).
+    pub fn spotlight(&self) -> Result<Vec<Spot>> {
+        self.spotlight_for(ProfileId::DEFAULT)
     }
 
     /// `profile`'s My List, most recently added first.
@@ -1097,7 +1216,7 @@ impl Store {
             ("trex_new", format!("trex_{k}_new"), "New"),
             ("trex_trending", format!("trex_{k}_trend"), "Trending"),
         ] {
-            let items = self.trex_row(profile, &row, kind)?;
+            let items = self.trex_browse_row(profile, &row, kind)?;
             if !items.is_empty() {
                 rows.push(Row {
                     id,

@@ -24,6 +24,7 @@ use crate::clients::trakt::{Trakt, TraktTitle};
 use crate::clients::xtream::Xtream;
 use crate::clients::{http_client, ClientError};
 use crate::config::Config;
+use crate::discover;
 use crate::model::{ItemRef, Kind, ProfileId, Source};
 use crate::rows::{self, Clients};
 use crate::store::write::{JellyfinEpisodeRow, JellyfinItemRow};
@@ -987,6 +988,25 @@ async fn sync_live(eng: &Engine, x: &Xtream, store: &mut Store) -> Result<(), St
     Ok(())
 }
 
+/// Currently trending for `kind`, cached in `trakt_cache` so an outage reuses the previous list.
+async fn trakt_trending(eng: &Engine, store: &Store, kind: Kind) -> Vec<TraktTitle> {
+    let key = format!("trending:{}", kind.as_str());
+    if let Some(t) = &eng.clients.trakt {
+        if let Ok(list) = t.trending(kind, 50).await {
+            if let Ok(s) = serde_json::to_string(&list) {
+                let _ = store.trakt_put(&key, &s);
+            }
+            return list;
+        }
+    }
+    store
+        .trakt_get(&key)
+        .ok()
+        .flatten()
+        .and_then(|(_, d)| serde_json::from_str(&d).ok())
+        .unwrap_or_default()
+}
+
 /// Weekly most-watched for `kind`, cached in `trakt_cache` so an outage reuses last week's.
 async fn weekly(eng: &Engine, store: &Store, kind: Kind) -> Vec<TraktTitle> {
     let key = format!("weekly:{}", kind.as_str());
@@ -1006,6 +1026,24 @@ async fn weekly(eng: &Engine, store: &Store, kind: Kind) -> Vec<TraktTitle> {
         .unwrap_or_default()
 }
 
+/// Caches the owner's Trakt watched movie and show key sets when OAuth-authenticated.
+async fn sync_trakt_watched(eng: &Engine, store: &Store) {
+    let Some(t) = &eng.clients.trakt else {
+        return;
+    };
+    if !t.authed().await {
+        return;
+    }
+    for kind in [Kind::Movie, Kind::Show] {
+        if let Ok(keys) = t.watched(kind).await {
+            let list: Vec<String> = keys.into_iter().collect();
+            if let Ok(s) = serde_json::to_string(&list) {
+                let _ = store.trakt_put(&format!("watched:{}", kind.as_str()), &s);
+            }
+        }
+    }
+}
+
 /// Replace a row unless tonight's is short and the previous one was a full row.
 fn keep_or_set(store: &mut Store, name: &str, items: &[ItemRef]) {
     let prev = store.home_row(name).unwrap_or_default();
@@ -1017,73 +1055,214 @@ fn keep_or_set(store: &mut Store, name: &str, items: &[ItemRef]) {
 
 async fn compute_rows(eng: &Engine, store: &mut Store, problems: &mut Vec<String>) {
     let c = &eng.clients;
-    let (wm, ws) = (
-        weekly(eng, store, Kind::Movie).await,
-        weekly(eng, store, Kind::Show).await,
-    );
-    let mut check = |what: &str, r: crate::store::Result<Vec<rows::Resolved>>| match r {
-        Ok(v) => v,
-        Err(e) => {
-            problem(problems, eng, format!("rows: {what}: {e}"));
-            Vec::new()
-        }
-    };
-    let rm = check("resolve movies", rows::resolve(store, Kind::Movie, &wm));
-    let rs = check("resolve shows", rows::resolve(store, Kind::Show, &ws));
     let t = now();
-    let day = rows::local_day(t);
-    let (year, _, _) = crate::text::civil_from_days(day);
-    let empty_seen = std::collections::HashMap::new();
-    // Trending first: New skips anything already trending.
-    for (kind, resolved, new_cat, k) in [
-        (
-            Kind::Movie,
-            &rm,
-            eng.cfg.xtream.new_movie_category.as_str(),
-            "movie",
-        ),
-        (
-            Kind::Show,
-            &rs,
-            eng.cfg.xtream.new_show_category.as_str(),
-            "show",
-        ),
-    ] {
-        let trend =
-            rows::trex_trending(store, c, kind, resolved, year as i32, day, &empty_seen).await;
-        keep_or_set(store, &format!("trex_{k}_trend"), &trend);
-        let trend_now = store
-            .home_row(&format!("trex_{k}_trend"))
-            .unwrap_or_default();
-        match rows::trex_new(store, kind, new_cat, &trend_now, t, day, &empty_seen) {
-            Ok(new) => keep_or_set(store, &format!("trex_{k}_new"), &new),
-            Err(e) => problem(problems, eng, format!("rows: trex new: {e}")),
+    let today = rows::local_day(t);
+    let today_str = today.to_string();
+    let same_day = store.meta("home_rows_day").ok().flatten().as_deref()
+        == Some(today_str.as_str())
+        && !store.home_row("spotlight").unwrap_or_default().is_empty();
+
+    if !same_day {
+        let (tm, ts) = (
+            trakt_trending(eng, store, Kind::Movie).await,
+            trakt_trending(eng, store, Kind::Show).await,
+        );
+        let (wm, ws) = (
+            weekly(eng, store, Kind::Movie).await,
+            weekly(eng, store, Kind::Show).await,
+        );
+        let bm = rows::blend_trakt(&tm, &wm);
+        let bs = rows::blend_trakt(&ts, &ws);
+        sync_trakt_watched(eng, store).await;
+
+        let mut check = |what: &str, r: crate::store::Result<Vec<rows::Resolved>>| match r {
+            Ok(v) => v,
+            Err(e) => {
+                problem(problems, eng, format!("rows: {what}: {e}"));
+                Vec::new()
+            }
+        };
+        let rm = check("resolve movies", rows::resolve(store, Kind::Movie, &bm));
+        let rs = check("resolve shows", rows::resolve(store, Kind::Show, &bs));
+
+        let spot = rows::spotlight(store, c, &rm, &rs, today).await;
+        if !spot.is_empty() {
+            let _ = store.set_home_row("spotlight", &spot);
         }
+        let spot_now = store.home_row("spotlight").unwrap_or_default();
+        let spot_tkeys: Vec<String> = spot_now
+            .iter()
+            .take(rows::SPOT_N)
+            .map(|it| discover::item_keys(store, it).0)
+            .collect();
+        let _ = store.record_impressions(today, 0, "spotlight", &spot_tkeys);
+        // Logos for Spotlight items that have none of their own (cached, misses included).
+        if c.trakt.is_some() {
+            for item in &spot_now {
+                let (_, logo) = store.trakt_wants(item).unwrap_or((false, false));
+                if logo {
+                    crate::people::ensure(store, c.trakt.as_ref(), item, false, true).await;
+                }
+            }
+        }
+
+        let (year, _, _) = crate::text::civil_from_days(today);
+        let trend_seen = store
+            .last_impression_days(&[0], &["trending"], today - rows::TREND_COOLDOWN_DAYS, today)
+            .unwrap_or_default();
+        let new_seen = store
+            .last_impression_days(&[0], &["discovery"], today - rows::NEW_COOLDOWN_DAYS, today)
+            .unwrap_or_default();
+        // Trending first: New skips anything already trending.
+        for (kind, resolved, new_cat, k) in [
+            (
+                Kind::Movie,
+                &rm,
+                eng.cfg.xtream.new_movie_category.as_str(),
+                "movie",
+            ),
+            (
+                Kind::Show,
+                &rs,
+                eng.cfg.xtream.new_show_category.as_str(),
+                "show",
+            ),
+        ] {
+            let trend =
+                rows::trex_trending(store, c, kind, resolved, year as i32, today, &trend_seen)
+                    .await;
+            keep_or_set(store, &format!("trex_{k}_trend"), &trend);
+            let trend_now = store
+                .home_row(&format!("trex_{k}_trend"))
+                .unwrap_or_default();
+            let trend_tkeys: Vec<String> = trend_now
+                .iter()
+                .take(rows::ROW_MAX)
+                .map(|it| discover::item_keys(store, it).0)
+                .collect();
+            let _ = store.record_impressions(today, 0, "trending", &trend_tkeys);
+            match rows::trex_new(store, kind, new_cat, &trend_now, t, today, &new_seen) {
+                Ok(new) => keep_or_set(store, &format!("trex_{k}_new"), &new),
+                Err(e) => problem(problems, eng, format!("rows: trex new: {e}")),
+            }
+        }
+
+        let mut spot_exclude = HashSet::new();
+        for it in spot_now.iter().take(rows::SPOT_N) {
+            spot_exclude.extend(discover::item_keys(store, it).1);
+        }
+        match discover::daily_picks(store, today, &spot_exclude) {
+            Ok(picks) => {
+                let _ = store.set_home_row("daily_picks", &picks);
+                let tkeys: Vec<String> = picks
+                    .iter()
+                    .take(rows::ROW_MAX)
+                    .map(|it| discover::item_keys(store, it).0)
+                    .collect();
+                let _ = store.record_impressions(today, 0, "discovery", &tkeys);
+            }
+            Err(e) => problem(problems, eng, format!("rows: daily_picks: {e}")),
+        }
+
+        let mut theme_exclude = spot_exclude;
+        for it in store
+            .home_row("daily_picks")
+            .unwrap_or_default()
+            .iter()
+            .take(rows::ROW_MAX)
+        {
+            theme_exclude.extend(discover::item_keys(store, it).1);
+        }
+        match discover::daily_theme(store, today, &theme_exclude) {
+            Ok(Some((theme_id, title, items))) => {
+                let _ = store.set_home_row("daily_theme", &items);
+                let _ = store.set_meta("daily_theme_title", &title);
+                let _ = store.record_theme(today, &theme_id);
+                let tkeys: Vec<String> = items
+                    .iter()
+                    .take(rows::ROW_MAX)
+                    .map(|it| discover::item_keys(store, it).0)
+                    .collect();
+                let _ = store.record_impressions(today, 0, "discovery", &tkeys);
+            }
+            Ok(None) => {
+                let _ = store.set_home_row("daily_theme", &[]);
+                let _ = store.set_meta("daily_theme_title", "");
+            }
+            Err(e) => problem(problems, eng, format!("rows: daily_theme: {e}")),
+        }
+
+        let _ = store.set_meta("home_rows_day", &today_str);
     }
-    let spot = rows::spotlight(store, c, &rm, &rs, day).await;
-    if !spot.is_empty() {
-        let _ = store.set_home_row("spotlight", &spot);
+
+    let mut shared_exclude = HashSet::new();
+    for it in store
+        .home_row("spotlight")
+        .unwrap_or_default()
+        .iter()
+        .take(rows::SPOT_N)
+        .chain(
+            store
+                .home_row("daily_picks")
+                .unwrap_or_default()
+                .iter()
+                .take(rows::ROW_MAX),
+        )
+        .chain(
+            store
+                .home_row("daily_theme")
+                .unwrap_or_default()
+                .iter()
+                .take(rows::ROW_MAX),
+        )
+    {
+        shared_exclude.extend(discover::item_keys(store, it).1);
     }
-    // Logos for Spotlight items that have none of their own (cached, misses included).
-    if c.trakt.is_some() {
-        for item in store.home_row("spotlight").unwrap_or_default() {
-            let (_, logo) = store.trakt_wants(&item).unwrap_or((false, false));
-            if logo {
-                crate::people::ensure(store, c.trakt.as_ref(), &item, false, true).await;
+
+    for p in profile_ids(store) {
+        let day_key = format!("profile_picks_day:{}", p.0);
+        if !same_day || store.meta(&day_key).ok().flatten().as_deref() != Some(today_str.as_str())
+        {
+            match discover::profile_picks(store, c, p, today, &shared_exclude).await {
+                Ok(items) => {
+                    let _ = store.set_profile_home_row(p, "profile_picks", &items);
+                    let tkeys: Vec<String> = items
+                        .iter()
+                        .map(|it| discover::item_keys(store, it).0)
+                        .collect();
+                    let _ = store.record_impressions(today, p.0, "profile_picks", &tkeys);
+                    let _ = store.set_meta(&day_key, &today_str);
+                }
+                Err(e) => problem(problems, eng, format!("rows: profile_picks ({}): {e}", p.0)),
             }
         }
     }
-    // Ratings/details for everything any profile's Home shows (cheap when cached).
+
+    // Ratings/details only for spotlight, trending, my_list, and continue (skipping
+    // daily_picks, daily_theme, and profile_picks to protect MDBList's 900/day cap).
     let mut home_items: Vec<ItemRef> = Vec::new();
     for p in profile_ids(store) {
-        for it in store
-            .home(p)
-            .map(|h| h.rows.into_iter().flat_map(|r| r.items).map(|c| c.item))
-            .into_iter()
-            .flatten()
-        {
-            if !home_items.contains(&it) {
-                home_items.push(it);
+        if let Ok(home) = store.home(p) {
+            for it in home
+                .spotlight
+                .into_iter()
+                .map(|s| s.item)
+                .chain(
+                    home.rows
+                        .into_iter()
+                        .filter(|r| {
+                            matches!(
+                                r.id,
+                                "my_list" | "continue" | "trex_movie_trend" | "trex_show_trend"
+                            )
+                        })
+                        .flat_map(|r| r.items)
+                        .map(|c| c.item),
+                )
+            {
+                if !home_items.contains(&it) {
+                    home_items.push(it);
+                }
             }
         }
     }
@@ -1104,18 +1283,17 @@ fn profile_ids(store: &Store) -> Vec<ProfileId> {
 
 async fn cache_art(eng: &Engine, store: &Store) {
     let mut urls: Vec<String> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
     let mut push = |s: &str| {
-        if !s.is_empty() {
+        if !s.is_empty() && seen_urls.insert(s.to_string()) {
             urls.push(s.to_string());
         }
     };
-    for (i, p) in profile_ids(store).into_iter().enumerate() {
+    for p in profile_ids(store) {
         if let Ok(home) = store.home(p) {
-            if i == 0 {
-                for s in &home.spotlight {
-                    push(&s.backdrop);
-                    push(&s.logo);
-                }
+            for s in &home.spotlight {
+                push(&s.backdrop);
+                push(&s.logo);
             }
             for c in home.rows.iter().flat_map(|r| r.items.iter()) {
                 push(&c.image);

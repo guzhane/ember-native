@@ -111,6 +111,72 @@ impl fmt::Display for ProfileId {
     }
 }
 
+/// Preferred default subtitle language for a profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubtitleLang {
+    #[default]
+    En,
+    Tr,
+}
+
+impl SubtitleLang {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubtitleLang::En => "en",
+            SubtitleLang::Tr => "tr",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubtitleLang::En => "English",
+            SubtitleLang::Tr => "Turkish",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" => Some(SubtitleLang::En),
+            "tr" => Some(SubtitleLang::Tr),
+            _ => None,
+        }
+    }
+
+    /// Whether a subtitle track's language code or title matches this preference.
+    pub fn matches_track(self, lang: &str, title: &str) -> bool {
+        let l = lang.trim().to_ascii_lowercase();
+        let t = title.trim().to_ascii_lowercase();
+        match self {
+            SubtitleLang::En => {
+                l == "en"
+                    || l == "eng"
+                    || l == "english"
+                    || l.starts_with("en-")
+                    || l.starts_with("en_")
+                    || t.contains("english")
+            }
+            SubtitleLang::Tr => {
+                l == "tr"
+                    || l == "tur"
+                    || l == "turkish"
+                    || l == "türkçe"
+                    || l.starts_with("tr-")
+                    || l.starts_with("tr_")
+                    || t.contains("turkish")
+                    || t.contains("türkçe")
+            }
+        }
+    }
+
+    /// mpv `slang` property value for this language.
+    pub fn mpv_slang(self) -> &'static str {
+        match self {
+            SubtitleLang::En => "en,eng",
+            SubtitleLang::Tr => "tr,tur",
+        }
+    }
+}
+
 /// A profile as the picker and Settings show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -121,6 +187,8 @@ pub struct Profile {
     pub has_pin: bool,
     /// Up-next autoplay of the next episode.
     pub autoplay: bool,
+    /// Default subtitle language for VOD playback.
+    pub subtitle_lang: SubtitleLang,
 }
 
 /// The episode after another one ([`crate::store::Store::next_episode`]).
@@ -164,12 +232,13 @@ pub struct Card {
     pub episode: Option<(i32, i32)>,
 }
 
-/// A home row (My List, Continue watching, Trending / New movies and shows) or a Trex
-/// browse row.
+/// A home row (My List, Continue watching, discovery rows, Trending / New movies and shows)
+/// or a Trex browse row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
-    /// Stable id. Home: `my_list`, `continue`, `trex_movie_trend`, `trex_show_trend`,
-    /// `trex_movie_new`, `trex_show_new`; Trex browse: `trex_new`, `trex_trending`.
+    /// Stable id. Home: `my_list`, `continue`, `daily_picks`, `daily_theme`, `profile_picks`,
+    /// `trex_movie_trend`, `trex_show_trend`, `trex_movie_new`, `trex_show_new`;
+    /// Trex browse: `trex_new`, `trex_trending`.
     pub id: &'static str,
     pub title: String,
     pub kind: RowKind,

@@ -689,7 +689,7 @@ fn home_rows_follow_the_kodi_order() {
     .unwrap();
     s.set_home_row("trex_movie_trend", &[ItemRef::trex(Kind::Movie, "3")])
         .unwrap();
-    s.set_home_row("trex_show_trend", &[ItemRef::trex(Kind::Show, "10")])
+    s.set_home_row("trex_show_trend", &[ItemRef::trex(Kind::Show, "11")])
         .unwrap();
     s.set_home_row(
         "trex_movie_new",
@@ -718,7 +718,7 @@ fn home_rows_follow_the_kodi_order() {
         .iter()
         .map(|r| (r.id, r.title.as_str(), r.items.len()))
         .collect();
-    // New shows: nothing computed, so the newest-titles fallback fills it.
+    // New shows: nothing computed, so the newest-titles fallback fills it (10 is in spotlight, so 11 survives).
     let new_shows = home.rows.iter().find(|r| r.id == "trex_show_new");
     assert_eq!(
         rows[..5],
@@ -727,7 +727,7 @@ fn home_rows_follow_the_kodi_order() {
             ("continue", "Continue watching", 1),
             ("trex_movie_trend", "Trending movies", 1),
             ("trex_show_trend", "Trending shows", 1),
-            ("trex_movie_new", "New movies", 2),
+            ("trex_movie_new", "New movies", 1),
         ]
     );
     assert_eq!(rows.len(), 5 + new_shows.is_some() as usize);
@@ -964,4 +964,281 @@ fn purge_caches_prunes_old_impressions_and_themes() {
         themes,
         std::collections::HashSet::from(["new_theme".to_string()])
     );
+}
+
+#[test]
+fn home_row_order_filters_watched_per_profile_and_dedupes() {
+    use std::collections::HashSet;
+
+    let mut s = Store::open_in_memory().unwrap();
+    let p1 = ProfileId::DEFAULT;
+    let profiles = s.profiles().unwrap();
+    assert!(profiles.len() >= 2);
+    let p2 = profiles[1].id;
+
+    // Seed Jellyfin items:
+    // - jf_w1 (tmdb 1001): played by default Jellyfin user (Profile 1)
+    // - jf_prog (tmdb 1002): in-progress for Continue Watching
+    // - jf_extra: extra unwatched Jellyfin item
+    s.replace_jellyfin_library(
+        &[
+            JellyfinItemRow {
+                id: "jf_w1".into(),
+                kind: "movie".into(),
+                title: "Cross Source Watched".into(),
+                sort_name: "Cross Source Watched".into(),
+                year: Some(2020),
+                tmdb: Some("1001".into()),
+                rating: Some(8.1),
+                poster: "https://img/jf_w1.jpg".into(),
+                backdrop: "https://img/jf_w1_bd.jpg".into(),
+                played: true,
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_prog".into(),
+                kind: "movie".into(),
+                title: "In Progress Movie".into(),
+                sort_name: "In Progress Movie".into(),
+                year: Some(2021),
+                tmdb: Some("1002".into()),
+                runtime_secs: 6000,
+                rating: Some(7.8),
+                poster: "https://img/jf_prog.jpg".into(),
+                backdrop: "https://img/jf_prog_bd.jpg".into(),
+                ..Default::default()
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+
+    // Seed Trex catalogue:
+    // - 1001: Trex copy of Cross Source Watched (same tmdb "1001")
+    // - 1002: Trex movie directly marked watched on p1
+    // - 1010..1059: 50 distinct Trex movies (tmdb 2010..2059)
+    // - 2010..2039: 30 distinct Trex shows (tmdb 3010..3039)
+    let mut cat = TrexCatalogue {
+        categories: vec![
+            ("movie".into(), "c_m".into(), "Drama".into(), "Drama".into()),
+            ("show".into(), "c_s".into(), "Drama".into(), "Drama".into()),
+        ],
+        ..Default::default()
+    };
+    cat.movies.push(movie(
+        1001,
+        "Cross Source Watched",
+        2020,
+        Some("1001"),
+        1_700_000_001,
+        0,
+        &["c_m"],
+    ));
+    cat.movies.push(movie(
+        1002,
+        "Trex Direct Watched",
+        2021,
+        Some("1003"),
+        1_700_000_002,
+        0,
+        &["c_m"],
+    ));
+    for i in 10..60 {
+        cat.movies.push(movie(
+            1000 + i,
+            &format!("Catalog Movie {i}"),
+            2020,
+            Some(&format!("{}", 2000 + i)),
+            1_700_000_000 + i,
+            0,
+            &["c_m"],
+        ));
+    }
+    for i in 10..40 {
+        let mut sh = series(2000 + i, &format!("Catalog Show {i}"), 1_700_000_000 + i);
+        sh.tmdb = Some(format!("{}", 3000 + i));
+        sh.categories = vec!["c_s".into()];
+        cat.series.push(sh);
+    }
+    s.replace_trex_catalogue(&cat).unwrap();
+    for i in 10..20 {
+        s.put_trex_details(
+            "movie",
+            &(1000 + i).to_string(),
+            &serde_json::json!({"backdrop_path": [format!("https://img/bd_{i}.jpg")]}),
+            None,
+        )
+        .unwrap();
+    }
+
+    // Profile 1: My List + Continue Watching + Trex direct watched (1002).
+    // Profile 2: My List + Continue Watching (nothing watched).
+    s.toggle_my_list(p1, &ItemRef::trex(Kind::Movie, "1059"))
+        .unwrap();
+    s.record_progress(p1, &ItemRef::jf(Kind::Movie, "jf_prog"), 1200, 6000)
+        .unwrap();
+    s.mark_watched(p1, &ItemRef::trex(Kind::Movie, "1002"), true)
+        .unwrap();
+
+    s.toggle_my_list(p2, &ItemRef::trex(Kind::Movie, "1058"))
+        .unwrap();
+    s.record_progress(p2, &ItemRef::jf(Kind::Movie, "jf_prog"), 600, 6000)
+        .unwrap();
+
+    // Spotlight buffer: starts with cross-source watched (1001) + 5 unwatched (1010..=1014) + 1015.
+    s.set_home_row(
+        "spotlight",
+        &[
+            ItemRef::trex(Kind::Movie, "1001"),
+            ItemRef::trex(Kind::Movie, "1010"),
+            ItemRef::trex(Kind::Movie, "1011"),
+            ItemRef::trex(Kind::Movie, "1012"),
+            ItemRef::trex(Kind::Movie, "1013"),
+            ItemRef::trex(Kind::Movie, "1014"),
+            ItemRef::trex(Kind::Movie, "1015"),
+        ],
+    )
+    .unwrap();
+
+    // Daily Picks: starts with Spotlight overlap (1010), cross-source watched (1001),
+    // direct watched (1002), then 1016..=1025 (10 items -> trim8 => 8 items: 1016..=1023).
+    let mut dp = vec![
+        ItemRef::trex(Kind::Movie, "1010"),
+        ItemRef::trex(Kind::Movie, "1001"),
+        ItemRef::trex(Kind::Movie, "1002"),
+    ];
+    for i in 16..=25 {
+        dp.push(ItemRef::trex(Kind::Movie, (1000 + i).to_string()));
+    }
+    s.set_home_row("daily_picks", &dp).unwrap();
+
+    // Daily Theme: overlaps daily_picks (1016), then 1024..=1033 (10 items -> 1024..=1031).
+    let mut dt = vec![ItemRef::trex(Kind::Movie, "1016")];
+    for i in 24..=33 {
+        dt.push(ItemRef::trex(Kind::Movie, (1000 + i).to_string()));
+    }
+    s.set_home_row("daily_theme", &dt).unwrap();
+    s.set_meta("daily_theme_title", "90s Thrillers").unwrap();
+
+    // Profile Picks: distinct per profile.
+    // p1 gets overlap with daily_theme (1024) + 1034..=1042 (9 items -> 8 items).
+    let mut p1_picks = vec![ItemRef::trex(Kind::Movie, "1024")];
+    for i in 34..=42 {
+        p1_picks.push(ItemRef::trex(Kind::Movie, (1000 + i).to_string()));
+    }
+    s.set_profile_home_row(p1, "profile_picks", &p1_picks)
+        .unwrap();
+
+    // p2 gets 2010..=2017 (8 shows).
+    let p2_picks: Vec<ItemRef> = (10..=17)
+        .map(|i| ItemRef::trex(Kind::Show, (2000 + i).to_string()))
+        .collect();
+    s.set_profile_home_row(p2, "profile_picks", &p2_picks)
+        .unwrap();
+
+    // Trending movies: starts with cross-source watched (1001), direct watched (1002),
+    // then 1043..=1050 (8 items).
+    let mut mt = vec![
+        ItemRef::trex(Kind::Movie, "1001"),
+        ItemRef::trex(Kind::Movie, "1002"),
+    ];
+    for i in 43..=50 {
+        mt.push(ItemRef::trex(Kind::Movie, (1000 + i).to_string()));
+    }
+    s.set_home_row("trex_movie_trend", &mt).unwrap();
+
+    // Trending shows: 2018..=2025 (8 shows).
+    let st: Vec<ItemRef> = (18..=25)
+        .map(|i| ItemRef::trex(Kind::Show, (2000 + i).to_string()))
+        .collect();
+    s.set_home_row("trex_show_trend", &st).unwrap();
+
+    // New movies: 1051..=1058 (8 items).
+    let mn: Vec<ItemRef> = (51..=58)
+        .map(|i| ItemRef::trex(Kind::Movie, (1000 + i).to_string()))
+        .collect();
+    s.set_home_row("trex_movie_new", &mn).unwrap();
+
+    // New shows: 2026..=2033 (8 shows).
+    let sn: Vec<ItemRef> = (26..=33)
+        .map(|i| ItemRef::trex(Kind::Show, (2000 + i).to_string()))
+        .collect();
+    s.set_home_row("trex_show_new", &sn).unwrap();
+
+    let h1 = s.home(p1).unwrap();
+    let row_ids: Vec<&str> = h1.rows.iter().map(|r| r.id).collect();
+    assert_eq!(
+        row_ids,
+        vec![
+            "my_list",
+            "continue",
+            "daily_picks",
+            "daily_theme",
+            "profile_picks",
+            "trex_movie_trend",
+            "trex_show_trend",
+            "trex_movie_new",
+            "trex_show_new",
+        ]
+    );
+
+    // Dynamic titles.
+    let theme_row = h1.rows.iter().find(|r| r.id == "daily_theme").unwrap();
+    assert_eq!(theme_row.title, "90s Thrillers");
+    let p1_picks_row = h1.rows.iter().find(|r| r.id == "profile_picks").unwrap();
+    assert_eq!(p1_picks_row.title, "Picked for Han");
+
+    // Spotlight for p1 hides cross-source watched 1001 and returns 5 slides (1010..=1014).
+    assert_eq!(h1.spotlight.len(), 5);
+    assert!(h1.spotlight.iter().all(|sp| sp.item.id != "1001"));
+
+    // Cross-source watched (1001) and direct watched (1002) never appear in any computed row on p1 Home.
+    let p1_computed_ids: Vec<String> = h1
+        .rows
+        .iter()
+        .filter(|r| r.id != "my_list" && r.id != "continue")
+        .flat_map(|r| r.items.iter().map(|c| c.item.id.clone()))
+        .collect();
+    assert!(!p1_computed_ids.contains(&"1001".to_string()));
+    assert!(!p1_computed_ids.contains(&"1002".to_string()));
+
+    // Cross-row deduplication: no tkey appears twice across Spotlight + computed rows on p1.
+    let mut seen_tkeys = HashSet::new();
+    for sp in &h1.spotlight {
+        let (tk, _) = ember_data::discover::item_keys(&s, &sp.item);
+        assert!(seen_tkeys.insert(tk), "duplicate spotlight tkey");
+    }
+    for r in h1
+        .rows
+        .iter()
+        .filter(|r| r.id != "my_list" && r.id != "continue")
+    {
+        for c in &r.items {
+            let (tk, _) = ember_data::discover::item_keys(&s, &c.item);
+            assert!(
+                seen_tkeys.insert(tk.clone()),
+                "duplicate tkey {tk} in row {}",
+                r.id
+            );
+        }
+    }
+
+    // Profile 2 sees 1001 in Spotlight and Trending, and its own "Picked for Nur" row.
+    let h2 = s.home(p2).unwrap();
+    assert_eq!(h2.spotlight.len(), 5);
+    assert_eq!(h2.spotlight[0].item, ItemRef::trex(Kind::Movie, "1001"));
+    let h2_picks = h2.rows.iter().find(|r| r.id == "profile_picks").unwrap();
+    assert_eq!(h2_picks.title, "Picked for Nur");
+    assert_eq!(h2_picks.items[0].item, ItemRef::trex(Kind::Show, "2010"));
+
+    // Trex browse does NOT hide watched items for p1, and caps at 16 with watched badges.
+    let browse = s.trex_browse(p1, Kind::Movie).unwrap();
+    let browse_trend = browse.iter().find(|r| r.id == "trex_trending").unwrap();
+    assert_eq!(browse_trend.items[0].item, ItemRef::trex(Kind::Movie, "1001"));
+    let direct_card = browse_trend
+        .items
+        .iter()
+        .find(|c| c.item == ItemRef::trex(Kind::Movie, "1002"))
+        .expect("watched item stays visible in trex_browse");
+    assert!(direct_card.watched);
 }
