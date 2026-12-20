@@ -47,6 +47,8 @@ pub struct ProfileModel {
     pub has_pin: bool,
     /// Autoplay next episode (Up-next card).
     pub autoplay: bool,
+    /// Default subtitle language (`"en"` or `"tr"`).
+    pub subtitle_lang: String,
 }
 
 impl Default for ProfileModel {
@@ -54,15 +56,25 @@ impl Default for ProfileModel {
     fn default() -> Self {
         ProfileModel {
             id: 1,
-            name: "Home".into(),
+            name: "Han".into(),
             color: 0,
             has_pin: false,
             autoplay: true,
+            subtitle_lang: "en".into(),
         }
     }
 }
 
 impl ProfileModel {
+    /// Human-readable label for `subtitle_lang`.
+    pub fn subtitle_lang_label(&self) -> &'static str {
+        if self.subtitle_lang.eq_ignore_ascii_case("tr") {
+            "Turkish"
+        } else {
+            "English"
+        }
+    }
+
     /// Uppercase first letter of the name ("?" for an empty name).
     pub fn initial(&self) -> String {
         self.name
@@ -244,18 +256,19 @@ impl Screen for ProfilePicker {
 }
 
 pub fn sample_profiles() -> Vec<ProfileModel> {
-    let p = |id, name: &str, color, has_pin| ProfileModel {
+    let p = |id, name: &str, color, has_pin, subtitle_lang: &str| ProfileModel {
         id,
         name: name.into(),
         color,
         has_pin,
         autoplay: true,
+        subtitle_lang: subtitle_lang.into(),
     };
     vec![
-        p(1, "Home", 0, false),
-        p(2, "Sam", 2, true),
-        p(3, "Alexandria-Konstantinos", 4, false),
-        p(4, "kids", 3, false),
+        p(1, "Home", 0, false, "en"),
+        p(2, "Sam", 2, true, "tr"),
+        p(3, "Alexandria-Konstantinos", 4, false, "en"),
+        p(4, "kids", 3, false, "en"),
     ]
 }
 

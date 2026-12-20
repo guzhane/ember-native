@@ -1474,16 +1474,19 @@ async fn trex_find_subtitles_and_srt_to_vtt_proxy() {
     let os_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let os_addr = os_listener.local_addr().unwrap();
     let srt_url = format!("http://{os_addr}/subs/matrix.srt");
+    let tr_srt_url = format!("http://{os_addr}/subs/matrix-tr.srt");
 
     let mock_os = Router::new()
         .route(
             "/subtitles/movie/tt0133093.json",
             get(move || {
                 let srt_url = srt_url.clone();
+                let tr_srt_url = tr_srt_url.clone();
                 async move {
                     axum::Json(json!({
                         "subtitles": [
-                            { "lang": "eng", "url": srt_url }
+                            { "lang": "eng", "url": srt_url },
+                            { "lang": "tur", "url": tr_srt_url }
                         ]
                     }))
                 }
@@ -1492,6 +1495,10 @@ async fn trex_find_subtitles_and_srt_to_vtt_proxy() {
         .route(
             "/subs/matrix.srt",
             get(|| async { "1\r\n00:00:01,000 --> 00:00:03,500\r\nHello Neo\r\n" }),
+        )
+        .route(
+            "/subs/matrix-tr.srt",
+            get(|| async { "1\r\n00:00:01,000 --> 00:00:03,500\r\nMerhaba Neo\r\n" }),
         );
     tokio::spawn(async move {
         let _ = axum::serve(os_listener, mock_os).await;
@@ -1594,4 +1601,17 @@ async fn trex_find_subtitles_and_srt_to_vtt_proxy() {
         "body: {vtt_body:?}"
     );
     assert!(vtt_body.contains("Hello Neo"), "body: {vtt_body:?}");
+
+    // Profile 2 (Nur, Turkish default) prioritizes Turkish even when config only lists "en".
+    let nur_resp: Value = client
+        .post(format!("{base}/api/subtitles/find/trex/movie/101?profile=2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(nur_resp["status"], "found");
+    assert_eq!(nur_resp["added"][0]["lang"], "tr");
+    assert_eq!(nur_resp["added"][0]["title"], "Turkish");
 }

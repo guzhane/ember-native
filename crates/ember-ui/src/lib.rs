@@ -179,6 +179,8 @@ pub enum Command {
     SetProfileColor { id: i64, color: u8 },
     /// Settings → Profile → Autoplay next episode toggled. Settings stays open.
     SetAutoplay { id: i64, on: bool },
+    /// Settings → Profile → Default subtitles (`"en"` or `"tr"`).
+    SetSubtitleLang { id: i64, lang: String },
     /// Settings → Profile → Delete profile → confirmed. Never sent for profile 1. Deleting
     /// the active profile switches to profile 1; Settings is refreshed or closed by the app.
     DeleteProfile(i64),

@@ -111,6 +111,16 @@ impl Bazarr {
 
     /// Searches Bazarr for `target` and triggers subtitle downloads for missing (or fallback) languages.
     pub async fn search_and_download(&self, target: &BazarrTarget) -> Result<BazarrSearchResult> {
+        self.search_and_download_for(target, None).await
+    }
+
+    /// Searches Bazarr for `target`, prioritizing `preferred_lang` (ISO 639-1, e.g. `"tr"`)
+    /// when provided.
+    pub async fn search_and_download_for(
+        &self,
+        target: &BazarrTarget,
+        preferred_lang: Option<&str>,
+    ) -> Result<BazarrSearchResult> {
         match target {
             BazarrTarget::Movie {
                 tmdb,
@@ -118,8 +128,14 @@ impl Bazarr {
                 title,
                 year,
             } => {
-                self.search_movie(tmdb.as_deref(), imdb.as_deref(), title, *year)
-                    .await
+                self.search_movie(
+                    tmdb.as_deref(),
+                    imdb.as_deref(),
+                    title,
+                    *year,
+                    preferred_lang,
+                )
+                .await
             }
             BazarrTarget::Episode {
                 tvdb,
@@ -128,8 +144,15 @@ impl Bazarr {
                 season,
                 episode,
             } => {
-                self.search_episode(tvdb.as_deref(), imdb.as_deref(), title, *season, *episode)
-                    .await
+                self.search_episode(
+                    tvdb.as_deref(),
+                    imdb.as_deref(),
+                    title,
+                    *season,
+                    *episode,
+                    preferred_lang,
+                )
+                .await
             }
         }
     }
@@ -140,6 +163,7 @@ impl Bazarr {
         imdb: Option<&str>,
         title: &str,
         year: Option<i32>,
+        preferred_lang: Option<&str>,
     ) -> Result<BazarrSearchResult> {
         let v: Value = send_json(
             SERVICE,
@@ -155,7 +179,7 @@ impl Bazarr {
         let Some(radarr_id) = movie.get("radarrId").and_then(Value::as_i64) else {
             return Ok(unmatched());
         };
-        let targets = missing_targets(movie, &self.languages);
+        let targets = missing_targets(movie, &self.languages, preferred_lang);
         self.patch_subtitles(
             "/api/movies/subtitles",
             &[("radarrid", radarr_id.to_string())],
@@ -171,6 +195,7 @@ impl Bazarr {
         title: &str,
         season: i32,
         episode: i32,
+        preferred_lang: Option<&str>,
     ) -> Result<BazarrSearchResult> {
         let series_val: Value = send_json(
             SERVICE,
@@ -203,7 +228,7 @@ impl Bazarr {
             return Ok(unmatched());
         };
 
-        let targets = missing_targets(ep, &self.languages);
+        let targets = missing_targets(ep, &self.languages, preferred_lang);
         self.patch_subtitles(
             "/api/episodes/subtitles",
             &[
@@ -265,7 +290,26 @@ pub async fn find_subtitles_via_bazarr(
     item_id: &str,
     target: &BazarrTarget,
 ) -> Result<SubtitleFindOutcome> {
-    find_subtitles_via_bazarr_with_delays(bazarr, jf, item_id, target, &DEFAULT_POLL_DELAYS).await
+    find_subtitles_via_bazarr_for(bazarr, jf, item_id, target, None).await
+}
+
+/// Like [`find_subtitles_via_bazarr`], prioritizing `preferred_lang` (ISO 639-1) when provided.
+pub async fn find_subtitles_via_bazarr_for(
+    bazarr: &Bazarr,
+    jf: &Jellyfin,
+    item_id: &str,
+    target: &BazarrTarget,
+    preferred_lang: Option<&str>,
+) -> Result<SubtitleFindOutcome> {
+    find_subtitles_via_bazarr_with_delays_for(
+        bazarr,
+        jf,
+        item_id,
+        target,
+        preferred_lang,
+        &DEFAULT_POLL_DELAYS,
+    )
+    .await
 }
 
 /// Same as [`find_subtitles_via_bazarr`], with caller-provided poll delays (for unit tests).
@@ -276,10 +320,21 @@ pub async fn find_subtitles_via_bazarr_with_delays(
     target: &BazarrTarget,
     delays: &[Duration],
 ) -> Result<SubtitleFindOutcome> {
+    find_subtitles_via_bazarr_with_delays_for(bazarr, jf, item_id, target, None, delays).await
+}
+
+async fn find_subtitles_via_bazarr_with_delays_for(
+    bazarr: &Bazarr,
+    jf: &Jellyfin,
+    item_id: &str,
+    target: &BazarrTarget,
+    preferred_lang: Option<&str>,
+    delays: &[Duration],
+) -> Result<SubtitleFindOutcome> {
     let existing = jf.text_subtitles(item_id).await.unwrap_or_default();
     let existing_indices: HashSet<i64> = existing.iter().map(|s| s.index).collect();
 
-    let res = bazarr.search_and_download(target).await?;
+    let res = bazarr.search_and_download_for(target, preferred_lang).await?;
     if !res.matched {
         return Ok(SubtitleFindOutcome {
             matched: false,
@@ -425,7 +480,11 @@ fn match_series<'a>(
     })
 }
 
-fn missing_targets(item: &Value, fallback: &[String]) -> Vec<(String, bool, bool)> {
+fn missing_targets(
+    item: &Value,
+    fallback: &[String],
+    preferred_lang: Option<&str>,
+) -> Vec<(String, bool, bool)> {
     let from_missing: Vec<(String, bool, bool)> = item
         .get("missing_subtitles")
         .and_then(Value::as_array)
@@ -444,12 +503,23 @@ fn missing_targets(item: &Value, fallback: &[String]) -> Vec<(String, bool, bool
         })
         .unwrap_or_default();
 
-    if !from_missing.is_empty() {
-        return from_missing;
+    let mut targets = if !from_missing.is_empty() {
+        from_missing
+    } else {
+        fallback
+            .iter()
+            .map(|lang| (lang.clone(), false, false))
+            .collect()
+    };
+
+    if let Some(pref) = preferred_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pos) = targets.iter().position(|(c, _, _)| c.eq_ignore_ascii_case(pref)) {
+            let item = targets.remove(pos);
+            targets.insert(0, item);
+        } else {
+            targets.insert(0, (pref.to_ascii_lowercase(), false, false));
+        }
     }
 
-    fallback
-        .iter()
-        .map(|lang| (lang.clone(), false, false))
-        .collect()
+    targets
 }

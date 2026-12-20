@@ -241,7 +241,7 @@ async fn missing_profile_is_default_and_unknown_or_garbage_is_404() {
     // Profile endpoints ignore a stale `profile=` (the picker must still load).
     let (st, list) = get(&c, format!("{base}/api/profiles?profile=99")).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list.as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -250,38 +250,38 @@ async fn my_list_and_progress_are_per_profile() {
     let base = real_app(&tmp, Config::default(), None).await;
     let c = Client::new();
 
-    let (st, p2) = post_json(&c, format!("{base}/api/profiles"), json!({"name": "Kids"})).await;
+    let (st, p3) = post_json(&c, format!("{base}/api/profiles"), json!({"name": "Kids"})).await;
     assert_eq!(st, StatusCode::CREATED);
-    let id2 = p2["id"].as_i64().unwrap();
-    assert_eq!(id2, 2);
-    assert_eq!(p2["color"], 1, "next palette colour when none is given");
+    let id3 = p3["id"].as_i64().unwrap();
+    assert_eq!(id3, 3);
+    assert_eq!(p3["color"], 2, "next palette colour when none is given");
 
     let (_, ml) = post_json(
         &c,
-        format!("{base}/api/mylist?profile=2"),
+        format!("{base}/api/mylist?profile={id3}"),
         json!({"source": "trex", "kind": "movie", "id": "501"}),
     )
     .await;
     assert_eq!(ml["in_my_list"], true);
     let (_, pr) = post_json(
         &c,
-        format!("{base}/api/progress?profile=2"),
+        format!("{base}/api/progress?profile={id3}"),
         json!({"source": "jf", "kind": "movie", "id": "jfm1", "position_secs": 1800.0,
                "duration_secs": 7200.0, "event": "stop"}),
     )
     .await;
     assert_eq!(pr["ok"], true);
 
-    // Profile 2 sees both.
-    let (_, info2) = get(&c, format!("{base}/api/info/trex/movie/501?profile=2")).await;
-    assert_eq!(info2["in_my_list"], true);
-    let (_, jf2) = get(&c, format!("{base}/api/info/jf/movie/jfm1?profile=2")).await;
-    assert_eq!(jf2["resume_secs"], 1800);
-    let (_, home2) = get(&c, format!("{base}/api/home?profile=2")).await;
-    assert!(row_has(&home2, "my_list", "501"), "{home2}");
-    assert!(row_has(&home2, "continue", "jfm1"), "{home2}");
-    let (_, play2) = get(&c, format!("{base}/api/play/jf/movie/jfm1?profile=2")).await;
-    assert_eq!(play2["resume_secs"], 1800);
+    // Profile 3 sees both.
+    let (_, info3) = get(&c, format!("{base}/api/info/trex/movie/501?profile={id3}")).await;
+    assert_eq!(info3["in_my_list"], true);
+    let (_, jf3) = get(&c, format!("{base}/api/info/jf/movie/jfm1?profile={id3}")).await;
+    assert_eq!(jf3["resume_secs"], 1800);
+    let (_, home3) = get(&c, format!("{base}/api/home?profile={id3}")).await;
+    assert!(row_has(&home3, "my_list", "501"), "{home3}");
+    assert!(row_has(&home3, "continue", "jfm1"), "{home3}");
+    let (_, play3) = get(&c, format!("{base}/api/play/jf/movie/jfm1?profile={id3}")).await;
+    assert_eq!(play3["resume_secs"], 1800);
 
     // Profile 1 (explicit and implicit) sees neither.
     for q in ["", "?profile=1"] {
@@ -299,13 +299,13 @@ async fn my_list_and_progress_are_per_profile() {
     // Trex progress is recorded for the active profile too.
     post_json(
         &c,
-        format!("{base}/api/progress?profile=2"),
+        format!("{base}/api/progress?profile={id3}"),
         json!({"source": "trex", "kind": "movie", "id": "501", "position_secs": 1200.0,
                "duration_secs": 6000.0}),
     )
     .await;
     assert_eq!(
-        get(&c, format!("{base}/api/info/trex/movie/501?profile=2"))
+        get(&c, format!("{base}/api/info/trex/movie/501?profile={id3}"))
             .await
             .1["resume_secs"],
         1200
@@ -315,12 +315,12 @@ async fn my_list_and_progress_are_per_profile() {
         0
     );
 
-    // Deleting profile 2 makes its id unknown.
+    // Deleting profile 3 makes its id unknown.
     assert_eq!(
-        delete(&c, format!("{base}/api/profiles/2")).await.0,
+        delete(&c, format!("{base}/api/profiles/{id3}")).await.0,
         StatusCode::NO_CONTENT
     );
-    let (st, v) = get(&c, format!("{base}/api/home?profile=2")).await;
+    let (st, v) = get(&c, format!("{base}/api/home?profile={id3}")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(v["error"], "unknown_profile");
 }
@@ -335,7 +335,10 @@ async fn profiles_crud_and_validation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         list,
-        json!([{"id": 1, "name": "Home", "color": 0, "has_pin": false, "autoplay": true}])
+        json!([
+            {"id": 1, "name": "Han", "color": 0, "has_pin": false, "autoplay": true, "subtitle_lang": "en"},
+            {"id": 2, "name": "Nur", "color": 1, "has_pin": false, "autoplay": true, "subtitle_lang": "tr"}
+        ])
     );
 
     let (st, p) = post_json(
@@ -347,7 +350,7 @@ async fn profiles_crud_and_validation() {
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(
         p,
-        json!({"id": 2, "name": "Kids", "color": 3, "has_pin": false, "autoplay": true})
+        json!({"id": 3, "name": "Kids", "color": 3, "has_pin": false, "autoplay": true, "subtitle_lang": "en"})
     );
 
     for bad in [json!({"name": "   "}), json!({"name": "x".repeat(25)})] {
@@ -355,32 +358,58 @@ async fn profiles_crud_and_validation() {
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "invalid_name");
     }
+    let (st, v) = post_json(
+        &c,
+        format!("{base}/api/profiles"),
+        json!({"name": "BadLang", "subtitle_lang": "fr"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "invalid_subtitle_lang");
+
     let (st, _) = post_json(&c, format!("{base}/api/profiles"), json!({"color": 1})).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "missing name");
 
     let (st, p) = post_json(
         &c,
-        format!("{base}/api/profiles/2"),
-        json!({"name": "Kiddos", "color": 9, "autoplay": false}),
+        format!("{base}/api/profiles/3"),
+        json!({"name": "Kiddos", "color": 9, "autoplay": false, "subtitle_lang": "tr"}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         p,
-        json!({"id": 2, "name": "Kiddos", "color": 1, "has_pin": false, "autoplay": false})
+        json!({"id": 3, "name": "Kiddos", "color": 1, "has_pin": false, "autoplay": false, "subtitle_lang": "tr"})
     );
-    // A bad name changes nothing, not even the other fields.
+    // A bad name or bad subtitle_lang changes nothing, not even the other fields.
     let (st, v) = post_json(
         &c,
-        format!("{base}/api/profiles/2"),
+        format!("{base}/api/profiles/3"),
         json!({"name": "", "color": 5}),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"], "invalid_name");
+    let (st, v) = post_json(
+        &c,
+        format!("{base}/api/profiles/3"),
+        json!({"color": 5, "subtitle_lang": "de"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "invalid_subtitle_lang");
     let (_, list) = get(&c, format!("{base}/api/profiles")).await;
-    assert_eq!(list[1]["name"], "Kiddos");
-    assert_eq!(list[1]["color"], 1);
+    assert_eq!(list[2]["name"], "Kiddos");
+    assert_eq!(list[2]["color"], 1);
+    assert_eq!(list[2]["subtitle_lang"], "tr");
+
+    // /api/play exposes the active profile's default_subtitle_lang.
+    let (_, play_han) = get(&c, format!("{base}/api/play/jf/movie/jfm1?profile=1")).await;
+    assert_eq!(play_han["default_subtitle_lang"], "en");
+    let (_, play_nur) = get(&c, format!("{base}/api/play/jf/movie/jfm1?profile=2")).await;
+    assert_eq!(play_nur["default_subtitle_lang"], "tr");
+    let (_, play_live) = get(&c, format!("{base}/api/play/live/channel/100?profile=2")).await;
+    assert_eq!(play_live["default_subtitle_lang"], Value::Null);
 
     for path in ["/api/profiles/42", "/api/profiles/abc"] {
         let (st, v) = post_json(&c, format!("{base}{path}"), json!({"autoplay": true})).await;
@@ -391,10 +420,10 @@ async fn profiles_crud_and_validation() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(v, json!({"error": "cannot_delete_default"}));
     assert_eq!(
-        delete(&c, format!("{base}/api/profiles/2")).await.0,
+        delete(&c, format!("{base}/api/profiles/3")).await.0,
         StatusCode::NO_CONTENT
     );
-    let (st, v) = delete(&c, format!("{base}/api/profiles/2")).await;
+    let (st, v) = delete(&c, format!("{base}/api/profiles/3")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(v["error"], "not_found");
     assert_eq!(
@@ -404,7 +433,7 @@ async fn profiles_crud_and_validation() {
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
 
     // DELETE is allowed by CORS.
@@ -718,7 +747,10 @@ async fn sample_mode_profiles_parity() {
     let (_, list) = get(&c, format!("{base}/api/profiles")).await;
     assert_eq!(
         list,
-        json!([{"id": 1, "name": "Home", "color": 0, "has_pin": false, "autoplay": true}])
+        json!([
+            {"id": 1, "name": "Han", "color": 0, "has_pin": false, "autoplay": true, "subtitle_lang": "en"},
+            {"id": 2, "name": "Nur", "color": 1, "has_pin": false, "autoplay": true, "subtitle_lang": "tr"}
+        ])
     );
     let (st, p) = post_json(
         &c,
@@ -729,7 +761,7 @@ async fn sample_mode_profiles_parity() {
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(
         p,
-        json!({"id": 2, "name": "Kids", "color": 2, "has_pin": false, "autoplay": true})
+        json!({"id": 3, "name": "Kids", "color": 2, "has_pin": false, "autoplay": true, "subtitle_lang": "en"})
     );
     assert_eq!(
         post_json(&c, format!("{base}/api/profiles"), json!({"name": ""}))
@@ -739,13 +771,14 @@ async fn sample_mode_profiles_parity() {
     );
     let (st, p) = post_json(
         &c,
-        format!("{base}/api/profiles/2"),
-        json!({"name": "Kiddos", "color": 10}),
+        format!("{base}/api/profiles/3"),
+        json!({"name": "Kiddos", "color": 10, "subtitle_lang": "tr"}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(p["name"], "Kiddos");
     assert_eq!(p["color"], 2);
+    assert_eq!(p["subtitle_lang"], "tr");
 
     // Unknown profile → 404 everywhere user state is involved.
     let (st, v) = get(&c, format!("{base}/api/home?profile=9")).await;
