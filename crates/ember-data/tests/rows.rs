@@ -3,13 +3,16 @@
 
 mod common;
 
-use ember_data::clients::trakt::{TraktIds, TraktTitle};
+use ember_data::clients::trakt::{Trakt, TraktIds, TraktTitle};
+use ember_data::config::TraktConfig;
 use ember_data::discover;
 use ember_data::model::*;
 use ember_data::rows;
 use ember_data::store::write::*;
 use ember_data::store::Store;
 use std::collections::{HashMap, HashSet};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn catalogue_store() -> Store {
     let mut s = Store::open_in_memory().unwrap();
@@ -999,4 +1002,465 @@ fn daily_theme_prioritizes_unwatched_and_dedupes_without_tmdb() {
             "played Jellyfin item should trail unwatched items on day {day}"
         );
     }
+}
+
+fn plain_clients(trakt: Option<Trakt>) -> rows::Clients {
+    rows::Clients {
+        http: reqwest::Client::new(),
+        jellyfin: None,
+        xtream: None,
+        trakt,
+        mdblist: None,
+    }
+}
+
+#[tokio::test]
+async fn profile_picks_empty_without_history_or_mylist() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.replace_jellyfin_library(
+        &[JellyfinItemRow {
+            id: "jf1".into(),
+            kind: "movie".into(),
+            title: "Played On Default".into(),
+            sort_name: "Played On Default".into(),
+            year: Some(2020),
+            tmdb: Some("71001".into()),
+            genres: "Sci-Fi".into(),
+            rating: Some(8.2),
+            poster: "https://img/jf1.jpg".into(),
+            played: true,
+            ..Default::default()
+        }],
+        &[],
+    )
+    .unwrap();
+
+    let mut cat = TrexCatalogue {
+        categories: vec![("movie".into(), "c_sci".into(), "Sci-Fi".into(), "Sci-Fi".into())],
+        ..Default::default()
+    };
+    for i in 1..=12 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 100 + i,
+            title: format!("SciFi {i}"),
+            norm: format!("scifi {i}"),
+            mkey: format!("scifi {i}"),
+            year: Some(2020),
+            tmdb: Some(format!("{}", 72_000 + i)),
+            rating: Some(7.5),
+            icon: format!("https://img/sf_{i}.jpg"),
+            pref: 0,
+            categories: vec!["c_sci".into()],
+            ..Default::default()
+        });
+    }
+    s.replace_trex_catalogue(&cat).unwrap();
+    s.mark_watched(ProfileId::DEFAULT, &ItemRef::jf(Kind::Movie, "jf1"), true)
+        .unwrap();
+
+    let fresh_profile = s.create_profile("FreshKid", 2).unwrap().id;
+    let clients = plain_clients(None);
+    let picks = discover::profile_picks(&s, &clients, fresh_profile, 100, &HashSet::new())
+        .await
+        .unwrap();
+    assert!(picks.is_empty());
+}
+
+#[tokio::test]
+async fn profile_picks_uses_local_genre_fallback_and_isolates_profiles() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.replace_jellyfin_library(
+        &[
+            JellyfinItemRow {
+                id: "jf_sci_seed".into(),
+                kind: "movie".into(),
+                title: "Sci-Fi Seed".into(),
+                sort_name: "Sci-Fi Seed".into(),
+                year: Some(2020),
+                tmdb: Some("60001".into()),
+                genres: "Sci-Fi".into(),
+                rating: Some(8.2),
+                poster: "https://img/jf_sci_seed.jpg".into(),
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_sci_rec".into(),
+                kind: "movie".into(),
+                title: "Sci-Fi JF Rec".into(),
+                sort_name: "Sci-Fi JF Rec".into(),
+                year: Some(2021),
+                tmdb: Some("60002".into()),
+                genres: "Sci-Fi".into(),
+                rating: Some(7.9),
+                poster: "https://img/jf_sci_rec.jpg".into(),
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_com_seed".into(),
+                kind: "movie".into(),
+                title: "Comedy Seed".into(),
+                sort_name: "Comedy Seed".into(),
+                year: Some(2019),
+                tmdb: Some("60003".into()),
+                genres: "Comedy".into(),
+                rating: Some(7.8),
+                poster: "https://img/jf_com_seed.jpg".into(),
+                ..Default::default()
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+
+    let mut cat = TrexCatalogue {
+        categories: vec![
+            ("movie".into(), "c_sci".into(), "Sci-Fi".into(), "Sci-Fi".into()),
+            ("movie".into(), "c_com".into(), "Comedy".into(), "Comedy".into()),
+        ],
+        ..Default::default()
+    };
+    for i in 1..=14 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 100 + i,
+            title: format!("SciFi Trex {i}"),
+            norm: format!("scifi trex {i}"),
+            mkey: format!("scifi trex {i}"),
+            year: Some(2020),
+            tmdb: Some(format!("{}", 61_000 + i)),
+            rating: Some(7.4),
+            icon: format!("https://img/sft_{i}.jpg"),
+            pref: 0,
+            categories: vec!["c_sci".into()],
+            ..Default::default()
+        });
+    }
+    // Low-rated and CAM Sci-Fi should be filtered out.
+    cat.movies.push(TrexMovieRow {
+        stream_id: 190,
+        title: "SciFi Low".into(),
+        norm: "scifi low".into(),
+        mkey: "scifi low".into(),
+        year: Some(2021),
+        tmdb: Some("61900".into()),
+        rating: Some(5.5),
+        icon: "https://img/sft_low.jpg".into(),
+        pref: 0,
+        categories: vec!["c_sci".into()],
+        ..Default::default()
+    });
+    cat.movies.push(TrexMovieRow {
+        stream_id: 191,
+        title: "SciFi CAM".into(),
+        norm: "scifi cam".into(),
+        mkey: "scifi cam".into(),
+        year: Some(2024),
+        tmdb: Some("61901".into()),
+        rating: Some(7.5),
+        icon: "https://img/sft_cam.jpg".into(),
+        pref: 2,
+        categories: vec!["c_sci".into()],
+        ..Default::default()
+    });
+    for i in 1..=12 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 200 + i,
+            title: format!("Comedy Trex {i}"),
+            norm: format!("comedy trex {i}"),
+            mkey: format!("comedy trex {i}"),
+            year: Some(2021),
+            tmdb: Some(format!("{}", 62_000 + i)),
+            rating: Some(7.6),
+            icon: format!("https://img/cmt_{i}.jpg"),
+            pref: 0,
+            categories: vec!["c_com".into()],
+            ..Default::default()
+        });
+    }
+    s.replace_trex_catalogue(&cat).unwrap();
+
+    let p1 = ProfileId(1);
+    let p2 = ProfileId(2);
+    s.mark_watched(p1, &ItemRef::jf(Kind::Movie, "jf_sci_seed"), true)
+        .unwrap();
+    s.add_to_my_list(p1, &ItemRef::trex(Kind::Movie, "102"), 1_700_000_000)
+        .unwrap();
+    s.mark_watched(p2, &ItemRef::jf(Kind::Movie, "jf_com_seed"), true)
+        .unwrap();
+
+    let clients = plain_clients(None);
+    let exclude = HashSet::from(["tmdb:61003".to_string()]);
+    let picks1 = discover::profile_picks(&s, &clients, p1, 100, &exclude)
+        .await
+        .unwrap();
+
+    assert!(picks1.len() == 8 || picks1.len() == 16);
+    assert!(!picks1.contains(&ItemRef::jf(Kind::Movie, "jf_sci_seed")));
+    assert!(!picks1.contains(&ItemRef::trex(Kind::Movie, "102")));
+    assert!(!picks1.contains(&ItemRef::trex(Kind::Movie, "103")));
+    assert!(!picks1.contains(&ItemRef::trex(Kind::Movie, "190")));
+    assert!(!picks1.contains(&ItemRef::trex(Kind::Movie, "191")));
+    for it in &picks1 {
+        let is_scifi = it == &ItemRef::jf(Kind::Movie, "jf_sci_rec")
+            || (it.source == Source::Trex
+                && it.id.parse::<i64>().is_ok_and(|n| (101..=114).contains(&n)));
+        assert!(is_scifi, "unexpected non-Sci-Fi item for p1: {it:?}");
+    }
+
+    // Record p1 impressions; p2 must remain isolated from both p1's watch history and impressions.
+    let p1_keys: Vec<String> = picks1
+        .iter()
+        .map(|it| discover::item_keys(&s, it).0)
+        .collect();
+    s.record_impressions(100, p1.0, "profile_picks", &p1_keys)
+        .unwrap();
+
+    // On day 101, p1's unseen Sci-Fi candidates must move ahead of the 8 cooled items from day 100.
+    let picks1_day101 = discover::profile_picks(&s, &clients, p1, 101, &exclude)
+        .await
+        .unwrap();
+    assert_eq!(picks1_day101.len(), 8);
+    let p1_set: HashSet<_> = picks1.iter().cloned().collect();
+    assert!(
+        picks1_day101[..5].iter().all(|it| !p1_set.contains(it)),
+        "fresh Sci-Fi items should lead ahead of cooled day-100 items"
+    );
+
+    let picks2 = discover::profile_picks(&s, &clients, p2, 100, &HashSet::new())
+        .await
+        .unwrap();
+    assert!(picks2.len() == 8 || picks2.len() == 16);
+    assert!(!picks2.contains(&ItemRef::jf(Kind::Movie, "jf_com_seed")));
+    for it in &picks2 {
+        let is_comedy = it.source == Source::Trex
+            && it.id.parse::<i64>().is_ok_and(|n| (201..=212).contains(&n));
+        assert!(is_comedy, "unexpected non-Comedy item for p2: {it:?}");
+    }
+}
+
+#[tokio::test]
+async fn profile_picks_blends_cached_trakt_related() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.replace_jellyfin_library(
+        &[
+            JellyfinItemRow {
+                id: "jf_matrix".into(),
+                kind: "movie".into(),
+                title: "The Matrix".into(),
+                sort_name: "Matrix".into(),
+                year: Some(1999),
+                imdb: Some("tt0133093".into()),
+                tmdb: Some("603".into()),
+                genres: "Sci-Fi".into(),
+                rating: Some(8.7),
+                poster: "https://img/matrix.jpg".into(),
+                ..Default::default()
+            },
+            JellyfinItemRow {
+                id: "jf_gits".into(),
+                kind: "movie".into(),
+                title: "Ghost in the Shell".into(),
+                sort_name: "Ghost in the Shell".into(),
+                year: Some(1995),
+                imdb: Some("tt0113568".into()),
+                tmdb: Some("9323".into()),
+                genres: "Animation".into(),
+                rating: Some(8.0),
+                poster: "https://img/gits.jpg".into(),
+                ..Default::default()
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+
+    let mut cat = TrexCatalogue {
+        categories: vec![
+            ("movie".into(), "c_sci".into(), "Sci-Fi".into(), "Sci-Fi".into()),
+            ("movie".into(), "c_neo".into(), "Noir".into(), "Noir".into()),
+        ],
+        ..Default::default()
+    };
+    // Playable Trex related item whose category is NOT Sci-Fi (so only Trakt /related finds it).
+    cat.movies.push(TrexMovieRow {
+        stream_id: 301,
+        title: "Dark City".into(),
+        norm: "dark city".into(),
+        mkey: "dark city".into(),
+        year: Some(1998),
+        tmdb: Some("2666".into()),
+        rating: Some(7.6),
+        icon: "https://img/dark_city.jpg".into(),
+        pref: 0,
+        categories: vec!["c_neo".into()],
+        ..Default::default()
+    });
+    for i in 1..=10 {
+        cat.movies.push(TrexMovieRow {
+            stream_id: 400 + i,
+            title: format!("SciFi Local {i}"),
+            norm: format!("scifi local {i}"),
+            mkey: format!("scifi local {i}"),
+            year: Some(2020),
+            tmdb: Some(format!("{}", 85_000 + i)),
+            rating: Some(7.5),
+            icon: format!("https://img/sfl_{i}.jpg"),
+            pref: 0,
+            categories: vec!["c_sci".into()],
+            ..Default::default()
+        });
+    }
+    s.replace_trex_catalogue(&cat).unwrap();
+
+    let p1 = ProfileId(1);
+    s.mark_watched(p1, &ItemRef::jf(Kind::Movie, "jf_matrix"), true)
+        .unwrap();
+
+    // Seed trakt_cache with related:movie:tt0133093 (including one unplayable item).
+    let related = vec![
+        TraktTitle {
+            title: "Dark City".into(),
+            year: Some(1998),
+            ids: TraktIds {
+                imdb: Some("tt0118929".into()),
+                tmdb: Some(2666),
+                ..Default::default()
+            },
+        },
+        TraktTitle {
+            title: "Ghost in the Shell".into(),
+            year: Some(1995),
+            ids: TraktIds {
+                imdb: Some("tt0113568".into()),
+                tmdb: Some(9323),
+                ..Default::default()
+            },
+        },
+        TraktTitle {
+            title: "Nowhere Film".into(),
+            year: Some(2001),
+            ids: TraktIds {
+                tmdb: Some(999_999),
+                ..Default::default()
+            },
+        },
+    ];
+    s.trakt_put(
+        "related:movie:tt0133093",
+        &serde_json::to_string(&related).unwrap(),
+    )
+    .unwrap();
+
+    let picks_cached = discover::profile_picks(&s, &plain_clients(None), p1, 100, &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(picks_cached.len(), 8);
+    assert_eq!(picks_cached[0], ItemRef::trex(Kind::Movie, "301"));
+    assert_eq!(picks_cached[1], ItemRef::jf(Kind::Movie, "jf_gits"));
+
+    // Also verify mock HTTP Trakt lookup via by_tmdb -> related when seed only has tmdb.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search/tmdb/603"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "type": "movie",
+                "movie": {
+                    "title": "The Matrix",
+                    "year": 1999,
+                    "ids": { "trakt": 481, "imdb": "tt0133093", "tmdb": 603 }
+                }
+            }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/movies/481/related"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&related))
+        .mount(&server)
+        .await;
+
+    let mut s2 = Store::open_in_memory().unwrap();
+    let mut cat2 = cat;
+    cat2.movies.push(TrexMovieRow {
+        stream_id: 300,
+        title: "The Matrix".into(),
+        norm: "matrix".into(),
+        mkey: "matrix".into(),
+        year: Some(1999),
+        tmdb: Some("603".into()),
+        rating: Some(8.7),
+        icon: "https://img/matrix.jpg".into(),
+        pref: 0,
+        categories: vec!["c_sci".into()],
+        ..Default::default()
+    });
+    s2.replace_trex_catalogue(&cat2).unwrap();
+    s2.replace_jellyfin_library(
+        &[JellyfinItemRow {
+            id: "jf_gits".into(),
+            kind: "movie".into(),
+            title: "Ghost in the Shell".into(),
+            sort_name: "Ghost in the Shell".into(),
+            year: Some(1995),
+            imdb: Some("tt0113568".into()),
+            tmdb: Some("9323".into()),
+            genres: "Animation".into(),
+            rating: Some(8.0),
+            poster: "https://img/gits.jpg".into(),
+            ..Default::default()
+        }],
+        &[],
+    )
+    .unwrap();
+    // 50% progress on Trex movie (has tmdb "603", no imdb).
+    assert!(s2
+        .record_progress(p1, &ItemRef::trex(Kind::Movie, "300"), 1500, 3000)
+        .unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let trakt = Trakt::with_base(
+        reqwest::Client::new(),
+        &TraktConfig {
+            client_id: "cid".into(),
+            ..Default::default()
+        },
+        dir.path().join("trakt.json"),
+        &server.uri(),
+    )
+    .unwrap();
+    let picks_http =
+        discover::profile_picks(&s2, &plain_clients(Some(trakt)), p1, 100, &HashSet::new())
+            .await
+            .unwrap();
+    assert_eq!(picks_http.len(), 8);
+    assert_eq!(picks_http[0], ItemRef::trex(Kind::Movie, "301"));
+    assert_eq!(picks_http[1], ItemRef::jf(Kind::Movie, "jf_gits"));
+    assert!(s2.trakt_get("tmdb2trakt:movie:603").unwrap().is_some());
+    assert!(s2.trakt_get("related:movie:481").unwrap().is_some());
+
+    // Trakt HTTP 500 errors must be swallowed cleanly and fall back to local genre picks.
+    let err_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&err_server)
+        .await;
+    let mut s3 = Store::open_in_memory().unwrap();
+    s3.replace_trex_catalogue(&cat2).unwrap();
+    s3.mark_watched(p1, &ItemRef::trex(Kind::Movie, "300"), true)
+        .unwrap();
+    let bad_trakt = Trakt::with_base(
+        reqwest::Client::new(),
+        &TraktConfig {
+            client_id: "cid".into(),
+            ..Default::default()
+        },
+        dir.path().join("trakt_err.json"),
+        &err_server.uri(),
+    )
+    .unwrap();
+    let picks_fallback =
+        discover::profile_picks(&s3, &plain_clients(Some(bad_trakt)), p1, 100, &HashSet::new())
+            .await
+            .unwrap();
+    assert_eq!(picks_fallback.len(), 8);
 }

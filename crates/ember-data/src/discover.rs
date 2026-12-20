@@ -1,8 +1,9 @@
 //! Canonical title keys, deterministic daily hashing, and discovery helpers.
 
-use crate::model::{ItemRef, Kind, Source};
-use crate::rows::{apply_cooldown, ROW_BUF};
-use crate::store::{Result, Store};
+use crate::clients::trakt::TraktTitle;
+use crate::model::{ItemRef, Kind, ProfileId, Source};
+use crate::rows::{apply_cooldown, lookup_ids, resolve, trim8, Clients, ROW_BUF};
+use crate::store::{now, Result, Store};
 use crate::text::match_key;
 use rusqlite::{types::Value, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -915,6 +916,597 @@ pub fn daily_theme(
         return Ok(Some(found));
     }
     pick_theme_from_list(store, &recent_list, day, exclude_tkeys, &last_seen)
+}
+
+const TRAKT_RELATED_TTL: i64 = 7 * 86400;
+
+struct SeedEntry {
+    item: ItemRef,
+    tkey: String,
+    all_keys: HashSet<String>,
+}
+
+struct ProfileCand {
+    item: ItemRef,
+    tkey: String,
+    all_keys: HashSet<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_profile_cand(
+    out: &mut Vec<ProfileCand>,
+    seen_keys: &mut HashSet<String>,
+    blocked_keys: &HashSet<String>,
+    item: ItemRef,
+    tmdb: Option<&str>,
+    imdb: Option<&str>,
+    mkey: &str,
+    year: Option<i32>,
+    title: &str,
+) {
+    let mk = if mkey.is_empty() && !title.is_empty() {
+        match_key(title)
+    } else {
+        mkey.to_string()
+    };
+    let (tkey, all_keys) = keys_for_meta(&item, tmdb, imdb, &mk, year);
+    if !all_keys.is_disjoint(blocked_keys) || !all_keys.is_disjoint(seen_keys) {
+        return;
+    }
+    seen_keys.extend(all_keys.iter().cloned());
+    out.push(ProfileCand {
+        item,
+        tkey,
+        all_keys,
+    });
+}
+
+fn profile_seeds_and_mylist_keys(
+    store: &Store,
+    profile: ProfileId,
+) -> Result<(Vec<SeedEntry>, HashSet<String>)> {
+    let mut raw: Vec<(i64, ItemRef)> = Vec::new();
+    {
+        let mut st = store.conn.prepare_cached(
+            "SELECT source, kind, id, series_id, updated
+             FROM watch_history
+             WHERE profile = ?1
+               AND (
+                 (kind = 'movie' AND (finished != 0 OR (total > 0 AND pos * 10 >= total * 3)))
+                 OR (kind = 'episode' AND (finished != 0 OR pos > 0))
+                 OR (kind = 'show' AND finished != 0)
+               )
+             ORDER BY updated DESC",
+        )?;
+        let rows = st
+            .query_map([profile.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (source, kind, id, series_id, updated) in rows {
+            let Some(src) = Source::parse(&source) else {
+                continue;
+            };
+            let item = match kind.as_str() {
+                "movie" => Some(ItemRef::new(src, Kind::Movie, id)),
+                "show" => Some(ItemRef::new(src, Kind::Show, id)),
+                "episode" => {
+                    let sid = if !series_id.is_empty() {
+                        series_id
+                    } else {
+                        match src {
+                            Source::Jellyfin => store
+                                .conn
+                                .prepare_cached(
+                                    "SELECT series_id FROM jellyfin_episodes WHERE id = ?",
+                                )?
+                                .query_row([&id], |r| r.get::<_, String>(0))
+                                .optional()?
+                                .unwrap_or_default(),
+                            Source::Trex => store
+                                .conn
+                                .prepare_cached(
+                                    "SELECT series_id FROM trex_episodes WHERE id = ?",
+                                )?
+                                .query_row([&id], |r| r.get::<_, i64>(0).map(|n| n.to_string()))
+                                .optional()?
+                                .unwrap_or_default(),
+                        }
+                    };
+                    if sid.is_empty() {
+                        None
+                    } else {
+                        Some(ItemRef::new(src, Kind::Show, sid))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(it) = item {
+                raw.push((updated, it));
+            }
+        }
+    }
+
+    let mut my_list_keys = HashSet::new();
+    {
+        let mut st = store.conn.prepare_cached(
+            "SELECT source, kind, id, added FROM my_list WHERE profile = ?1 ORDER BY added DESC",
+        )?;
+        let rows = st
+            .query_map([profile.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (source, kind, id, added) in rows {
+            let (Some(src), Some(k)) = (Source::parse(&source), Kind::parse(&kind)) else {
+                continue;
+            };
+            if k == Kind::Episode {
+                continue;
+            }
+            let it = ItemRef::new(src, k, id);
+            let (_, keys) = item_keys(store, &it);
+            my_list_keys.extend(keys);
+            raw.push((added, it));
+        }
+    }
+
+    raw.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut seed_seen = HashSet::new();
+    let mut seeds = Vec::new();
+    for (_, item) in raw {
+        let (tkey, all_keys) = item_keys(store, &item);
+        if !all_keys.is_disjoint(&seed_seen) {
+            continue;
+        }
+        seed_seen.extend(all_keys.iter().cloned());
+        seeds.push(SeedEntry {
+            item,
+            tkey,
+            all_keys,
+        });
+        if seeds.len() >= 12 {
+            break;
+        }
+    }
+    Ok((seeds, my_list_keys))
+}
+
+fn push_genre_tokens(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for part in raw.split(['/', ',', '&', '|']) {
+        let tok = part.trim().to_ascii_lowercase();
+        if tok.len() < 2 {
+            continue;
+        }
+        if seen.insert(tok.clone()) {
+            out.push(tok.clone());
+        }
+        if tok == "sci-fi" && seen.insert("science fiction".to_string()) {
+            out.push("science fiction".to_string());
+        } else if tok == "science fiction" && seen.insert("sci-fi".to_string()) {
+            out.push("sci-fi".to_string());
+        }
+    }
+}
+
+fn collect_seed_genres(store: &Store, seeds: &[SeedEntry]) -> Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut seen = HashSet::new();
+    for seed in seeds {
+        match (seed.item.source, seed.item.kind) {
+            (Source::Jellyfin, Kind::Movie | Kind::Show) => {
+                if let Some(genres) = store
+                    .conn
+                    .prepare_cached("SELECT genres FROM jellyfin_items WHERE id = ?")?
+                    .query_row([&seed.item.id], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    push_genre_tokens(&genres, &mut tokens, &mut seen);
+                }
+            }
+            (Source::Trex, Kind::Movie) => {
+                if let Ok(id) = seed.item.id.parse::<i64>() {
+                    let sql = store.g(
+                        "SELECT c.name FROM trex_movie_cat mc
+                         JOIN trex_categories c ON c.kind = 'movie' AND c.id = mc.cat_id
+                         WHERE mc.stream_id = ?",
+                    )?;
+                    let mut st = store.conn.prepare_cached(&sql)?;
+                    let rows = st.query_map([id], |r| r.get::<_, String>(0))?;
+                    for r in rows {
+                        push_genre_tokens(&r?, &mut tokens, &mut seen);
+                    }
+                }
+            }
+            (Source::Trex, Kind::Show) => {
+                if let Ok(id) = seed.item.id.parse::<i64>() {
+                    if let Some(genre) = store
+                        .conn
+                        .prepare_cached(&store.g("SELECT genre FROM trex_series WHERE series_id = ?")?)?
+                        .query_row([id], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        push_genre_tokens(&genre, &mut tokens, &mut seen);
+                    }
+                    let sql = store.g(
+                        "SELECT c.name FROM trex_series_cat sc
+                         JOIN trex_categories c ON c.kind = 'show' AND c.id = sc.cat_id
+                         WHERE sc.series_id = ?",
+                    )?;
+                    let mut st = store.conn.prepare_cached(&sql)?;
+                    let rows = st.query_map([id], |r| r.get::<_, String>(0))?;
+                    for r in rows {
+                        push_genre_tokens(&r?, &mut tokens, &mut seen);
+                    }
+                }
+            }
+            (_, Kind::Episode) => {}
+        }
+    }
+    Ok(tokens)
+}
+
+async fn trakt_seed_id(
+    store: &Store,
+    clients: &Clients,
+    item: &ItemRef,
+) -> Result<Option<String>> {
+    let mut ids = lookup_ids(store, item)?;
+    if ids.imdb.is_none() && item.source == Source::Trex && item.kind == Kind::Show {
+        ids.imdb = trex_imdb(store, "show", &item.id);
+    }
+    if let Some(imdb) = clean_id(ids.imdb.as_deref()) {
+        return Ok(Some(imdb.to_string()));
+    }
+    let Some(tmdb) = clean_id(ids.tmdb.as_deref()) else {
+        return Ok(None);
+    };
+    let key = format!("tmdb2trakt:{}:{tmdb}", item.kind.as_str());
+    let cached = store.trakt_get(&key)?;
+    let fresh_now = now();
+    if let Some((fetched, ref data)) = cached {
+        if fresh_now - fetched < TRAKT_RELATED_TTL {
+            let trimmed = data.trim();
+            return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
+        }
+    }
+    if let Some(trakt) = &clients.trakt {
+        match trakt.by_tmdb(item.kind, tmdb).await {
+            Ok(Some(t)) => {
+                let resolved_id = t
+                    .ids
+                    .trakt
+                    .map(|n| n.to_string())
+                    .or_else(|| {
+                        t.ids
+                            .imdb
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        t.ids
+                            .slug
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                let _ = store.trakt_put(&key, resolved_id.as_deref().unwrap_or(""));
+                return Ok(resolved_id);
+            }
+            Ok(None) => {
+                let _ = store.trakt_put(&key, "");
+                return Ok(None);
+            }
+            Err(_) => {
+                // Swallow network errors cleanly; fall back to stale cache if present.
+            }
+        }
+    }
+    Ok(cached
+        .map(|(_, d)| d.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+async fn trakt_related_for_seed(
+    store: &Store,
+    clients: &Clients,
+    item: &ItemRef,
+) -> Result<Vec<ItemRef>> {
+    let Some(trakt_id) = trakt_seed_id(store, clients, item).await? else {
+        return Ok(Vec::new());
+    };
+    let rel_key = format!("related:{}:{trakt_id}", item.kind.as_str());
+    let cached = store.trakt_get(&rel_key)?;
+    let fresh_now = now();
+    let titles: Vec<TraktTitle> = if let Some((fetched, ref data)) = cached {
+        if fresh_now - fetched < TRAKT_RELATED_TTL {
+            serde_json::from_str(data).unwrap_or_default()
+        } else if let Some(trakt) = &clients.trakt {
+            match trakt.related(item.kind, &trakt_id, 20).await {
+                Ok(list) => {
+                    if let Ok(s) = serde_json::to_string(&list) {
+                        let _ = store.trakt_put(&rel_key, &s);
+                    }
+                    list
+                }
+                Err(_) => serde_json::from_str(data).unwrap_or_default(),
+            }
+        } else {
+            serde_json::from_str(data).unwrap_or_default()
+        }
+    } else if let Some(trakt) = &clients.trakt {
+        match trakt.related(item.kind, &trakt_id, 20).await {
+            Ok(list) => {
+                if let Ok(s) = serde_json::to_string(&list) {
+                    let _ = store.trakt_put(&rel_key, &s);
+                }
+                list
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let resolved = resolve(store, item.kind, &titles)?;
+    Ok(resolved
+        .into_iter()
+        .filter(|r| !(r.item.source == Source::Trex && r.pref >= 2))
+        .map(|r| r.item)
+        .collect())
+}
+
+fn local_genre_fallback(
+    store: &Store,
+    tokens: &[String],
+    profile: ProfileId,
+    day: i64,
+    blocked_keys: &HashSet<String>,
+    seen_keys: &mut HashSet<String>,
+) -> Result<Vec<ProfileCand>> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let term_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let mut cands = Vec::new();
+
+    // Jellyfin items
+    {
+        let mut sql = String::from(
+            "SELECT id, kind, title, mkey, year, tmdb, imdb
+             FROM jellyfin_items
+             WHERE kind IN ('movie', 'show')
+               AND poster != ''
+               AND rating >= 6.8 AND rating < 9.9
+               AND ",
+        );
+        let mut args = Vec::new();
+        append_term_ors(&mut sql, &mut args, "genres", &term_refs);
+        let mut st = store.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i32>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, kind_s, title, mkey, year, tmdb, imdb) = r?;
+            let kind = if kind_s == "show" {
+                Kind::Show
+            } else {
+                Kind::Movie
+            };
+            push_profile_cand(
+                &mut cands,
+                seen_keys,
+                blocked_keys,
+                ItemRef::jf(kind, id),
+                tmdb.as_deref(),
+                imdb.as_deref(),
+                &mkey,
+                year,
+                &title,
+            );
+        }
+    }
+
+    // Trex movies
+    {
+        let mut sql = String::from(
+            "SELECT m.stream_id, m.title, m.mkey, m.year, m.tmdb
+             FROM trex_movies m
+             WHERE m.canon = 1 AND m.pref < 2 AND m.icon != ''
+               AND m.rating >= 6.8 AND m.rating < 9.9
+               AND EXISTS (SELECT 1 FROM trex_movie_cat mc
+                           JOIN trex_categories c ON c.kind = 'movie' AND c.id = mc.cat_id
+                           WHERE mc.stream_id = m.stream_id AND ",
+        );
+        let mut args = Vec::new();
+        append_term_ors(&mut sql, &mut args, "c.name", &term_refs);
+        sql.push(')');
+        let mut st = store.conn.prepare(&store.g(&sql)?)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i32>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, title, mkey, year, tmdb) = r?;
+            push_profile_cand(
+                &mut cands,
+                seen_keys,
+                blocked_keys,
+                ItemRef::trex(Kind::Movie, id.to_string()),
+                tmdb.as_deref(),
+                None,
+                &mkey,
+                year,
+                &title,
+            );
+        }
+    }
+
+    // Trex shows
+    {
+        let mut sql = String::from(
+            "SELECT s.series_id, s.title, s.mkey, s.year, s.tmdb
+             FROM trex_series s
+             WHERE s.canon = 1 AND s.pref < 2 AND s.cover != ''
+               AND s.rating >= 6.8 AND s.rating < 9.9
+               AND (",
+        );
+        let mut args = Vec::new();
+        append_term_ors(&mut sql, &mut args, "s.genre", &term_refs);
+        sql.push_str(
+            " OR EXISTS (SELECT 1 FROM trex_series_cat sc
+                         JOIN trex_categories c ON c.kind = 'show' AND c.id = sc.cat_id
+                         WHERE sc.series_id = s.series_id AND ",
+        );
+        append_term_ors(&mut sql, &mut args, "c.name", &term_refs);
+        sql.push_str("))");
+        let mut st = store.conn.prepare(&store.g(&sql)?)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i32>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, title, mkey, year, tmdb) = r?;
+            push_profile_cand(
+                &mut cands,
+                seen_keys,
+                blocked_keys,
+                ItemRef::trex(Kind::Show, id.to_string()),
+                tmdb.as_deref(),
+                None,
+                &mkey,
+                year,
+                &title,
+            );
+        }
+    }
+
+    cands.sort_by_key(|c| day_hash(day, profile.0 as u64 + 100, &c.tkey));
+    Ok(cands)
+}
+
+/// Per-profile taste recommendations built from up to 3 deterministically rotated seeds
+/// from `profile`'s `watch_history` and `my_list`: Trakt `/related` items first (cached 7
+/// days), followed by local genre/category matches (`rating >= 6.8 AND rating < 9.9`),
+/// excluding watched, `my_list`, and `exclude_tkeys` items, demoting 21-day impressions,
+/// and trimmed to 8 or 16 cards via [`trim8`].
+pub async fn profile_picks(
+    store: &Store,
+    clients: &Clients,
+    profile: ProfileId,
+    day: i64,
+    exclude_tkeys: &HashSet<String>,
+) -> Result<Vec<ItemRef>> {
+    let (mut seeds, my_list_keys) = profile_seeds_and_mylist_keys(store, profile)?;
+    if seeds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut blocked_keys = store.profile_watched_keys(profile)?;
+    blocked_keys.extend(my_list_keys);
+    blocked_keys.extend(exclude_tkeys.iter().cloned());
+    for s in &seeds {
+        blocked_keys.extend(s.all_keys.iter().cloned());
+    }
+
+    seeds.sort_by_key(|s| day_hash(day, profile.0 as u64, &s.tkey));
+    seeds.truncate(3);
+
+    let mut per_seed_related = Vec::with_capacity(seeds.len());
+    for s in &seeds {
+        per_seed_related.push(
+            trakt_related_for_seed(store, clients, &s.item)
+                .await?
+                .into_iter(),
+        );
+    }
+
+    let mut seen_keys = HashSet::new();
+    let mut cands = Vec::new();
+    loop {
+        let mut progressed = false;
+        for iter in &mut per_seed_related {
+            for item in iter.by_ref() {
+                progressed = true;
+                let (tkey, all_keys) = item_keys(store, &item);
+                if !all_keys.is_disjoint(&blocked_keys) || !all_keys.is_disjoint(&seen_keys) {
+                    continue;
+                }
+                seen_keys.extend(all_keys.iter().cloned());
+                cands.push(ProfileCand {
+                    item,
+                    tkey,
+                    all_keys,
+                });
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let genre_tokens = collect_seed_genres(store, &seeds)?;
+    let local = local_genre_fallback(
+        store,
+        &genre_tokens,
+        profile,
+        day,
+        &blocked_keys,
+        &mut seen_keys,
+    )?;
+    cands.extend(local);
+
+    let last_seen = store.last_impression_days(
+        &[0, profile.0],
+        &["discovery", "profile_picks"],
+        day - DISCOVERY_COOLDOWN_DAYS,
+        day,
+    )?;
+    let cooled = apply_cooldown(cands, &last_seen, |c| {
+        c.all_keys
+            .iter()
+            .filter(|k| last_seen.contains_key(*k))
+            .max_by_key(|k| last_seen.get(*k).copied())
+            .cloned()
+            .unwrap_or_else(|| c.tkey.clone())
+    });
+
+    let items: Vec<ItemRef> = cooled.into_iter().map(|c| c.item).collect();
+    Ok(trim8(items))
 }
 
 #[cfg(test)]
