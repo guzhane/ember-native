@@ -459,12 +459,13 @@ fn push_cand(
         mkey.to_string()
     };
     let (tkey, all_keys) = keys_for_meta(&item, tmdb, imdb, &mk, year);
-    if !seen_tkeys.insert(tkey.clone()) {
-        return;
-    }
     if !all_keys.is_disjoint(exclude_tkeys) {
         return;
     }
+    if !all_keys.is_disjoint(seen_tkeys) {
+        return;
+    }
+    seen_tkeys.extend(all_keys);
     out.push(PickCand {
         item,
         tkey,
@@ -713,7 +714,10 @@ fn query_theme_items(
     // Jellyfin items
     {
         let mut sql = String::from(
-            "SELECT i.id, i.kind, i.title, i.mkey, i.year, i.tmdb, i.imdb
+            "SELECT i.id, i.kind, i.title, i.mkey, i.year, i.tmdb, i.imdb,
+                    (i.played != 0 OR i.position_secs > 0
+                     OR EXISTS (SELECT 1 FROM jellyfin_episodes e
+                                WHERE e.series_id=i.id AND (e.played=1 OR e.position_secs>0))) AS seen
              FROM jellyfin_items i
              WHERE i.poster != '' AND i.rating >= ? AND i.rating < 9.9",
         );
@@ -738,10 +742,11 @@ fn query_theme_items(
                 r.get::<_, Option<i32>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, bool>(7)?,
             ))
         })?;
         for r in rows {
-            let (id, kind_s, title, mkey, year, tmdb, imdb) = r?;
+            let (id, kind_s, title, mkey, year, tmdb, imdb, played) = r?;
             let kind = if kind_s == "show" {
                 Kind::Show
             } else {
@@ -757,7 +762,7 @@ fn query_theme_items(
                 &mkey,
                 year,
                 &title,
-                false,
+                played,
             );
         }
     }
@@ -854,7 +859,7 @@ fn query_theme_items(
         }
     }
 
-    cands.sort_by_key(|c| day_hash(day, 3, &c.tkey));
+    cands.sort_by_key(|c| (c.played_default, day_hash(day, 3, &c.tkey)));
     let mut cands = apply_cooldown(cands, last_seen, |c| c.tkey.clone());
     cands.truncate(ROW_BUF);
     Ok(cands.into_iter().map(|c| c.item).collect())
