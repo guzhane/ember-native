@@ -2,7 +2,7 @@
 //! security) and the autoplay setting. Watch history and My List rows carry the profile id.
 
 use super::{now, Result, Store, StoreError};
-use crate::model::{Profile, ProfileId};
+use crate::model::{Profile, ProfileId, SubtitleLang};
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -24,6 +24,8 @@ pub enum ProfileError {
     InvalidName,
     /// A PIN must be exactly 4 ASCII digits.
     InvalidPin,
+    /// Subtitle language must be `"en"` or `"tr"`.
+    InvalidSubtitleLang,
     /// Profile 1 cannot be deleted.
     CannotDeleteDefault,
 }
@@ -48,6 +50,7 @@ impl std::fmt::Display for ProfileError {
             ProfileError::NotFound => "profile not found",
             ProfileError::InvalidName => "profile name must be 1 to 24 characters",
             ProfileError::InvalidPin => "PIN must be exactly 4 digits",
+            ProfileError::InvalidSubtitleLang => "subtitle language must be en or tr",
             ProfileError::CannotDeleteDefault => "the default profile cannot be deleted",
         })
     }
@@ -104,15 +107,17 @@ fn pin_matches(stored: &str, pin: &str) -> bool {
     unhex(salt).is_some_and(|salt| pin_hash(&salt, pin) == hash.to_ascii_lowercase())
 }
 
-const COLS: &str = "id, name, color, pin != '', autoplay";
+const COLS: &str = "id, name, color, pin != '', autoplay, subtitle_lang";
 
 fn profile_row(r: &rusqlite::Row) -> rusqlite::Result<Profile> {
+    let lang_raw: String = r.get(5)?;
     Ok(Profile {
         id: ProfileId(r.get(0)?),
         name: r.get(1)?,
         color: (r.get::<_, i64>(2)?.rem_euclid(8)) as u8,
         has_pin: r.get(3)?,
         autoplay: r.get(4)?,
+        subtitle_lang: SubtitleLang::parse(&lang_raw).unwrap_or_default(),
     })
 }
 
@@ -165,6 +170,14 @@ impl Store {
         self.update_profile(id, "autoplay", i64::from(on).into())
     }
 
+    pub fn set_profile_subtitle_lang(&mut self, id: ProfileId, lang: SubtitleLang) -> Result<()> {
+        self.update_profile(
+            id,
+            "subtitle_lang",
+            rusqlite::types::Value::Text(lang.as_str().to_string()),
+        )
+    }
+
     /// `Some(pin)` sets the PIN (exactly 4 ASCII digits, else [`ProfileError::InvalidPin`]);
     /// `None` removes it. Checking the current PIN first is the caller's business.
     pub fn set_profile_pin(&mut self, id: ProfileId, pin: Option<&str>) -> Result<()> {
@@ -186,8 +199,8 @@ impl Store {
         Ok(stored.is_empty() || pin_matches(&stored, pin))
     }
 
-    /// Deletes a profile with its watch history and My List, in one transaction. Profile 1
-    /// cannot be deleted ([`ProfileError::CannotDeleteDefault`]).
+    /// Deletes a profile with its watch history, My List, profile home rows, and impressions,
+    /// in one transaction. Profile 1 cannot be deleted ([`ProfileError::CannotDeleteDefault`]).
     pub fn delete_profile(&mut self, id: ProfileId) -> Result<()> {
         if id == ProfileId::DEFAULT {
             return Err(ProfileError::CannotDeleteDefault.err());
@@ -198,6 +211,8 @@ impl Store {
         }
         tx.execute("DELETE FROM watch_history WHERE profile=?", [id.0])?;
         tx.execute("DELETE FROM my_list WHERE profile=?", [id.0])?;
+        tx.execute("DELETE FROM profile_home_rows WHERE profile=?", [id.0])?;
+        tx.execute("DELETE FROM home_impressions WHERE profile=?", [id.0])?;
         tx.commit()
     }
 
@@ -224,27 +239,42 @@ mod tests {
     use crate::model::{ItemRef, Kind};
 
     #[test]
-    fn default_profile_exists() {
+    fn default_profiles_seeded_han_and_nur() {
         let s = Store::open_in_memory().unwrap();
         let p = s.profiles().unwrap();
-        assert_eq!(p.len(), 1);
+        assert_eq!(p.len(), 2);
         assert_eq!(
             p[0],
             Profile {
                 id: ProfileId::DEFAULT,
-                name: "Home".into(),
+                name: "Han".into(),
                 color: 0,
                 has_pin: false,
-                autoplay: true
+                autoplay: true,
+                subtitle_lang: SubtitleLang::En,
+            }
+        );
+        assert_eq!(
+            p[1],
+            Profile {
+                id: ProfileId(2),
+                name: "Nur".into(),
+                color: 1,
+                has_pin: false,
+                autoplay: true,
+                subtitle_lang: SubtitleLang::Tr,
             }
         );
     }
 
     #[test]
-    fn create_rename_colour_autoplay() {
+    fn create_rename_colour_autoplay_subtitle_lang() {
         let mut s = Store::open_in_memory().unwrap();
         let k = s.create_profile("  Kids  ", 10).unwrap();
-        assert_eq!((k.name.as_str(), k.color), ("Kids", 2));
+        assert_eq!(
+            (k.name.as_str(), k.color, k.subtitle_lang),
+            ("Kids", 2, SubtitleLang::En)
+        );
         assert_ne!(k.id, ProfileId::DEFAULT);
         let bad = s.create_profile("   ", 0).unwrap_err();
         assert_eq!(ProfileError::of(&bad), Some(ProfileError::InvalidName));
@@ -258,15 +288,26 @@ mod tests {
         s.rename_profile(k.id, "Children").unwrap();
         s.set_profile_color(k.id, 15).unwrap();
         s.set_profile_autoplay(k.id, false).unwrap();
+        s.set_profile_subtitle_lang(k.id, SubtitleLang::Tr).unwrap();
         let k2 = s.profile(k.id).unwrap().unwrap();
         assert_eq!(
-            (k2.name.as_str(), k2.color, k2.autoplay),
-            ("Children", 7, false)
+            (k2.name.as_str(), k2.color, k2.autoplay, k2.subtitle_lang),
+            ("Children", 7, false, SubtitleLang::Tr)
         );
         let names: Vec<String> = s.profiles().unwrap().into_iter().map(|p| p.name).collect();
-        assert_eq!(names[..2], ["Home".to_string(), "Children".to_string()]);
+        assert_eq!(
+            names[..3],
+            ["Han".to_string(), "Nur".to_string(), "Children".to_string()]
+        );
         assert_eq!(
             ProfileError::of(&s.rename_profile(ProfileId(99), "x").unwrap_err()),
+            Some(ProfileError::NotFound)
+        );
+        assert_eq!(
+            ProfileError::of(
+                &s.set_profile_subtitle_lang(ProfileId(99), SubtitleLang::Tr)
+                    .unwrap_err()
+            ),
             Some(ProfileError::NotFound)
         );
         assert!(s.profile(ProfileId(99)).unwrap().is_none());

@@ -34,8 +34,44 @@ pub fn migrations() -> Vec<String> {
         SPOTLIGHT_HISTORY.to_string(),
         // v6: profiles; watch history (now both sources) and My List per profile.
         PROFILES.to_string(),
+        // v7: per-profile default subtitle language + seed Han (en) and Nur (tr) when empty.
+        PROFILE_SUBTITLES.to_string(),
+        // v8: daily fresh recommendations (impressions, theme history, per-profile home rows).
+        DAILY_FRESH.to_string(),
     ]
 }
+
+const DAILY_FRESH: &str = r#"
+CREATE TABLE home_impressions(
+  day INTEGER NOT NULL,
+  profile INTEGER NOT NULL DEFAULT 0,
+  bucket TEXT NOT NULL,
+  tkey TEXT NOT NULL,
+  PRIMARY KEY(day, profile, bucket, tkey));
+CREATE INDEX home_imp_lookup ON home_impressions(profile, bucket, day);
+CREATE TABLE theme_history(
+  day INTEGER NOT NULL PRIMARY KEY,
+  theme_id TEXT NOT NULL);
+CREATE TABLE profile_home_rows(
+  profile INTEGER NOT NULL,
+  row TEXT NOT NULL,
+  pos INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  PRIMARY KEY(profile, row, pos));
+"#;
+
+const PROFILE_SUBTITLES: &str = r#"
+ALTER TABLE profiles ADD COLUMN subtitle_lang TEXT NOT NULL DEFAULT 'en';
+UPDATE profiles
+  SET name = 'Han', color = 0, subtitle_lang = 'en'
+  WHERE id = 1 AND name = 'Home' AND pin = '' AND (SELECT COUNT(*) FROM profiles) = 1;
+INSERT INTO profiles(id, name, color, pin, autoplay, subtitle_lang, created, sort)
+  SELECT 2, 'Nur', 1, '', 1, 'tr', strftime('%s','now'), 1
+  WHERE EXISTS (SELECT 1 FROM profiles WHERE id = 1 AND name = 'Han' AND pin = '')
+    AND (SELECT COUNT(*) FROM profiles) = 1;
+"#;
 
 const SPOTLIGHT_HISTORY: &str = r#"
 CREATE TABLE IF NOT EXISTS spotlight_history(

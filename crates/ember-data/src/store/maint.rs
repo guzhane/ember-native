@@ -22,6 +22,7 @@ pub struct Purged {
     pub usage: usize,
     /// Trex episode rows of shows gone from the catalogue.
     pub episodes: usize,
+    pub impressions: usize,
 }
 
 impl Store {
@@ -117,12 +118,16 @@ impl Store {
             )?,
             [],
         )?;
+        let cutoff_day = crate::rows::local_day(now()) - 60;
+        let impressions = c.execute("DELETE FROM home_impressions WHERE day < ?1", [cutoff_day])?
+            + c.execute("DELETE FROM theme_history WHERE day < ?1", [cutoff_day])?;
         Ok(Purged {
             details,
             mdblist,
             trakt,
             usage,
             episodes,
+            impressions,
         })
     }
 
@@ -177,7 +182,8 @@ mod tests {
                 mdblist: 1,
                 trakt: 1,
                 usage: 1,
-                episodes: 0
+                episodes: 0,
+                impressions: 0,
             }
         );
         assert!(s.trakt_get("people:b").unwrap().is_some());

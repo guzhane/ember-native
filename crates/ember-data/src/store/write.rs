@@ -2,8 +2,9 @@
 //! the old or the new data, never a half-written mix.
 
 use super::{now, Result, Store};
-use crate::model::ItemRef;
+use crate::model::{ItemRef, ProfileId};
 use rusqlite::{params, OptionalExtension};
+use std::collections::{HashMap, HashSet};
 
 /// One Trex movie as indexed (see [`crate::catalogue`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -597,6 +598,148 @@ impl Store {
             .conn
             .prepare_cached("SELECT source, kind, id FROM home_rows WHERE row=? ORDER BY pos")?;
         let rows = st.query_map([row], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (s, k, id) = r?;
+            if let (Some(s), Some(k)) = (
+                crate::model::Source::parse(&s),
+                crate::model::Kind::parse(&k),
+            ) {
+                out.push(ItemRef::new(s, k, id));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records displayed title keys for `day`, `profile` (`0` = shared), and `bucket`.
+    pub fn record_impressions(
+        &mut self,
+        day: i64,
+        profile: i64,
+        bucket: &str,
+        tkeys: &[String],
+    ) -> Result<()> {
+        if tkeys.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO home_impressions(day, profile, bucket, tkey) VALUES(?,?,?,?)",
+            )?;
+            for tkey in tkeys {
+                ins.execute(params![day, profile, bucket, tkey])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Most recent impression day (`MAX(day)`) per `tkey` across `profiles` and `buckets`
+    /// where `min_day <= day < before_day`.
+    pub fn last_impression_days(
+        &self,
+        profiles: &[i64],
+        buckets: &[&str],
+        min_day: i64,
+        before_day: i64,
+    ) -> Result<HashMap<String, i64>> {
+        if profiles.is_empty() || buckets.is_empty() || min_day >= before_day {
+            return Ok(HashMap::new());
+        }
+        let p_marks = vec!["?"; profiles.len()].join(",");
+        let b_marks = vec!["?"; buckets.len()].join(",");
+        let sql = format!(
+            "SELECT tkey, MAX(day) FROM home_impressions
+             WHERE profile IN ({p_marks}) AND bucket IN ({b_marks})
+               AND day >= ? AND day < ?
+             GROUP BY tkey"
+        );
+        let mut args: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(profiles.len() + buckets.len() + 2);
+        for &p in profiles {
+            args.push(rusqlite::types::Value::Integer(p));
+        }
+        for &b in buckets {
+            args.push(rusqlite::types::Value::Text(b.to_string()));
+        }
+        args.push(rusqlite::types::Value::Integer(min_day));
+        args.push(rusqlite::types::Value::Integer(before_day));
+
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (k, d) = r?;
+            out.insert(k, d);
+        }
+        Ok(out)
+    }
+
+    /// Records the chosen daily theme for `day`.
+    pub fn record_theme(&self, day: i64, theme_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO theme_history(day, theme_id) VALUES(?,?)",
+            params![day, theme_id],
+        )?;
+        Ok(())
+    }
+
+    /// Theme ids recorded in `min_day <= day < before_day`.
+    pub fn recent_themes(&self, min_day: i64, before_day: i64) -> Result<HashSet<String>> {
+        if min_day >= before_day {
+            return Ok(HashSet::new());
+        }
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT theme_id FROM theme_history WHERE day >= ?1 AND day < ?2")?;
+        let rows = st.query_map(params![min_day, before_day], |r| r.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Replaces a per-profile computed home row.
+    pub fn set_profile_home_row(
+        &mut self,
+        profile: ProfileId,
+        row: &str,
+        items: &[ItemRef],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM profile_home_rows WHERE profile=? AND row=?",
+            params![profile.0, row],
+        )?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO profile_home_rows(profile, row, pos, source, kind, id) VALUES(?,?,?,?,?,?)",
+            )?;
+            for (i, it) in items.iter().enumerate() {
+                ins.execute(params![
+                    profile.0,
+                    row,
+                    i as i64,
+                    it.source.as_str(),
+                    it.kind.as_str(),
+                    it.id
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// A per-profile computed home row's items in order.
+    pub fn profile_home_row(&self, profile: ProfileId, row: &str) -> Result<Vec<ItemRef>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT source, kind, id FROM profile_home_rows WHERE profile=? AND row=? ORDER BY pos",
+        )?;
+        let rows = st.query_map(params![profile.0, row], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
