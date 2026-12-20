@@ -842,3 +842,126 @@ fn favourites_prefer_exact_provider_names() {
     // exact name; country prefix dropped (HD, not the 4K twin); NBSP/case normalised; loose key.
     assert_eq!(got, vec![2, 4, 5, 6]);
 }
+
+#[test]
+fn impressions_record_query_and_prune() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.record_impressions(100, 0, "discovery", &["t:10".into(), "t:20".into()])
+        .unwrap();
+    s.record_impressions(100, 2, "profile_picks", &["t:30".into()])
+        .unwrap();
+    s.record_impressions(110, 0, "discovery", &["t:10".into(), "t:40".into()])
+        .unwrap();
+    s.record_impressions(110, 2, "profile_picks", &["t:50".into()])
+        .unwrap();
+    s.record_impressions(120, 0, "discovery", &["t:10".into(), "t:60".into()])
+        .unwrap();
+    s.record_impressions(120, 2, "profile_picks", &["t:70".into()])
+        .unwrap();
+    // Same-day idempotency: re-recording does not error or duplicate.
+    s.record_impressions(120, 0, "discovery", &["t:10".into(), "t:60".into()])
+        .unwrap();
+
+    let got = s
+        .last_impression_days(&[0, 2], &["discovery", "profile_picks"], 105, 120)
+        .unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got.get("t:10"), Some(&110));
+    assert_eq!(got.get("t:40"), Some(&110));
+    assert_eq!(got.get("t:50"), Some(&110));
+    assert!(!got.contains_key("t:20"));
+    assert!(!got.contains_key("t:30"));
+    assert!(!got.contains_key("t:60"));
+    assert!(!got.contains_key("t:70"));
+
+    // Filtering by profile/bucket narrows results.
+    let picks_only = s
+        .last_impression_days(&[2], &["profile_picks"], 100, 121)
+        .unwrap();
+    assert_eq!(picks_only.len(), 3);
+    assert_eq!(picks_only.get("t:30"), Some(&100));
+    assert_eq!(picks_only.get("t:50"), Some(&110));
+    assert_eq!(picks_only.get("t:70"), Some(&120));
+}
+
+#[test]
+fn theme_history_and_profile_home_rows() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.record_theme(100, "noir").unwrap();
+    s.record_theme(105, "scifi").unwrap();
+    s.record_theme(105, "thriller").unwrap();
+    s.record_theme(110, "comedy").unwrap();
+
+    let recent = s.recent_themes(102, 110).unwrap();
+    assert_eq!(recent, std::collections::HashSet::from(["thriller".to_string()]));
+
+    let p1 = ProfileId::DEFAULT;
+    let p2 = s.create_profile("Guest", 2).unwrap().id;
+    let p1_items = vec![ItemRef::trex(Kind::Movie, "1")];
+    let p2_items = vec![
+        ItemRef::jf(Kind::Show, "S1"),
+        ItemRef::trex(Kind::Movie, "2"),
+    ];
+    s.set_profile_home_row(p1, "picks", &p1_items).unwrap();
+    s.set_profile_home_row(p2, "picks", &p2_items).unwrap();
+    assert_eq!(s.profile_home_row(p2, "picks").unwrap(), p2_items);
+
+    let p2_replaced = vec![ItemRef::trex(Kind::Movie, "9")];
+    s.set_profile_home_row(p2, "picks", &p2_replaced).unwrap();
+    assert_eq!(s.profile_home_row(p2, "picks").unwrap(), p2_replaced);
+
+    s.record_impressions(100, 0, "discovery", &["t:0".into()])
+        .unwrap();
+    s.record_impressions(100, p1.0, "profile_picks", &["t:1".into()])
+        .unwrap();
+    s.record_impressions(100, p2.0, "profile_picks", &["t:2".into()])
+        .unwrap();
+
+    s.delete_profile(p2).unwrap();
+
+    assert!(s.profile_home_row(p2, "picks").unwrap().is_empty());
+    assert_eq!(s.profile_home_row(p1, "picks").unwrap(), p1_items);
+    assert!(s
+        .last_impression_days(&[p2.0], &["profile_picks"], 0, 200)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        s.last_impression_days(&[0], &["discovery"], 0, 200)
+            .unwrap()
+            .get("t:0"),
+        Some(&100)
+    );
+    assert_eq!(
+        s.last_impression_days(&[p1.0], &["profile_picks"], 0, 200)
+            .unwrap()
+            .get("t:1"),
+        Some(&100)
+    );
+}
+
+#[test]
+fn purge_caches_prunes_old_impressions_and_themes() {
+    let mut s = Store::open_in_memory().unwrap();
+    let today = ember_data::rows::local_day(ember_data::store::now());
+    s.record_impressions(today - 61, 0, "discovery", &["t:old1".into(), "t:old2".into()])
+        .unwrap();
+    s.record_impressions(today - 10, 0, "discovery", &["t:new".into()])
+        .unwrap();
+    s.record_theme(today - 61, "old_theme").unwrap();
+    s.record_theme(today - 10, "new_theme").unwrap();
+
+    let purged = s.purge_caches().unwrap();
+    assert_eq!(purged.impressions, 3);
+
+    let imps = s
+        .last_impression_days(&[0], &["discovery"], today - 100, today + 1)
+        .unwrap();
+    assert_eq!(imps.len(), 1);
+    assert_eq!(imps.get("t:new"), Some(&(today - 10)));
+
+    let themes = s.recent_themes(today - 100, today + 1).unwrap();
+    assert_eq!(
+        themes,
+        std::collections::HashSet::from(["new_theme".to_string()])
+    );
+}
