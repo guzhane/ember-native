@@ -8,6 +8,7 @@ pub mod sample;
 pub mod state;
 pub mod static_files;
 pub mod stream;
+pub mod subsync;
 pub mod system;
 
 use std::sync::Arc;
@@ -87,6 +88,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/subtitles/find/{source}/{kind}/{id}",
             post(api::find_subtitles_with_source),
         )
+        .route(
+            "/api/subtitles/sync/{source}/{kind}/{id}",
+            post(api::sync_subtitle),
+        )
         .route("/api/art/{token}", get(api::art))
         .route("/api/progress", post(api::progress))
         .route("/api/watched", post(api::watched))
@@ -108,6 +113,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/stream/jf/{id}/hls-seg", get(stream::jf_hls_seg))
         .route("/stream/jf/{id}/sub/{index}", get(stream::jf_subtitle))
         .route("/stream/sub/{token}", get(stream::external_subtitle))
+        .route("/stream/sub-synced/{token}", get(stream::synced_subtitle))
         .route("/stream/trex/{kind}/{id}", get(stream::trex_stream))
         .route("/stream/live/{id_with_ext}", get(stream::live_stream))
         .route("/stream/live-seg/{token}", get(stream::live_seg))

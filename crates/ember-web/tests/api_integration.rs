@@ -1615,3 +1615,61 @@ async fn trex_find_subtitles_and_srt_to_vtt_proxy() {
     assert_eq!(nur_resp["added"][0]["lang"], "tr");
     assert_eq!(nur_resp["added"][0]["title"], "Turkish");
 }
+
+#[tokio::test]
+async fn subtitle_sync_validation_and_synced_stream_cache() {
+    let store = Store::open_in_memory().unwrap();
+    let cfg = Config::default();
+    let state = AppState::new(store, cfg, None, None, None, StateOptions::default());
+    let token = {
+        let mut cache = state.synced_subs.lock().unwrap();
+        cache.insert("WEBVTT\n\n00:00:05.000 --> 00:00:07.000\nSynced line\n".into())
+    };
+    let base = spawn_app(state).await;
+    let client = reqwest::Client::new();
+
+    // GET /stream/sub-synced/{token} -> 200 OK, text/vtt; charset=utf-8
+    let resp = client
+        .get(format!("{base}/stream/sub-synced/{token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/vtt; charset=utf-8")
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Synced line"), "body: {body:?}");
+
+    // Unknown or malformed token -> 404
+    let miss = client
+        .get(format!("{base}/stream/sub-synced/not-a-valid-token"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+    // POST /api/subtitles/sync with external URL (SSRF attempt) -> 400 Bad Request
+    let ssrf = client
+        .post(format!("{base}/api/subtitles/sync/jf/movie/m1"))
+        .json(&serde_json::json!({
+            "url": "http://169.254.169.254/latest/meta-data/",
+            "position_secs": 120.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssrf.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid source/kind -> 400 Bad Request
+    let bad = client
+        .post(format!("{base}/api/subtitles/sync/live/channel/1"))
+        .json(&serde_json::json!({ "url": format!("/stream/sub-synced/{token}") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}

@@ -119,6 +119,8 @@ fn language_title(code: &str) -> String {
     }
 }
 
+const MAX_PER_LANGUAGE: usize = 3;
+
 fn match_subtitles(raw: &[RawSubtitle], languages: &[String]) -> Vec<RemoteSubtitle> {
     let mut requested: Vec<String> = languages
         .iter()
@@ -132,6 +134,7 @@ fn match_subtitles(raw: &[RawSubtitle], languages: &[String]) -> Vec<RemoteSubti
     let mut seen_urls = HashSet::new();
     let mut out = Vec::new();
     for lang in requested {
+        let mut matches = Vec::new();
         for sub in raw {
             let url = sub.url.trim();
             if url.is_empty() || seen_urls.contains(url) {
@@ -139,13 +142,25 @@ fn match_subtitles(raw: &[RawSubtitle], languages: &[String]) -> Vec<RemoteSubti
             }
             if matches_language(&sub.lang, &lang) {
                 seen_urls.insert(url.to_string());
-                out.push(RemoteSubtitle {
-                    title: language_title(&lang),
-                    lang,
-                    url: url.to_string(),
-                });
-                break;
+                matches.push(url.to_string());
+                if matches.len() >= MAX_PER_LANGUAGE {
+                    break;
+                }
             }
+        }
+        let base_title = language_title(&lang);
+        let multi = matches.len() > 1;
+        for (i, url) in matches.into_iter().enumerate() {
+            let title = if multi {
+                format!("{base_title} #{}", i + 1)
+            } else {
+                base_title.clone()
+            };
+            out.push(RemoteSubtitle {
+                title,
+                lang: lang.clone(),
+                url,
+            });
         }
     }
     out
@@ -227,7 +242,7 @@ mod tests {
             },
         ];
 
-        // Default languages when empty: ["en", "tr"]
+        // Default languages when empty: ["en", "tr"] — returns up to 3 per language
         let default_res = match_subtitles(&raw, &[]);
         assert_eq!(
             default_res,
@@ -239,8 +254,13 @@ mod tests {
                 },
                 RemoteSubtitle {
                     lang: "tr".into(),
-                    title: "Turkish".into(),
+                    title: "Turkish #1".into(),
                     url: "https://example.com/tr1.srt".into(),
+                },
+                RemoteSubtitle {
+                    lang: "tr".into(),
+                    title: "Turkish #2".into(),
+                    url: "https://example.com/tr2.srt".into(),
                 },
             ]
         );

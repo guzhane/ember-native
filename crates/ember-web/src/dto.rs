@@ -372,6 +372,27 @@ pub struct FindSubtitlesResp {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct SyncSubtitleReq {
+    /// Internal subtitle URL (`/stream/jf/.../sub/...`, `/stream/sub/...`, or `/stream/sub-synced/...`).
+    pub url: String,
+    /// Current playback position in seconds, used to centre the audio analysis window.
+    #[serde(default)]
+    pub position_secs: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SyncSubtitleResp {
+    /// "synced" | "already_synced" | "unavailable" | "error"
+    pub status: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub offset_secs: f64,
+    pub scale: f64,
+    pub confidence: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProgressReq {
     pub source: String,
     pub kind: String,
