@@ -3486,3 +3486,28 @@ html.platform-android #video-el {
   z-index: 200;
   pointer-events: none;
 }
+
+/* Boot Entry Animation Overlay */
+.entry-splash {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1920px;
+  height: 1080px;
+  background: #14171C;
+  z-index: 999;
+  opacity: 1;
+  -webkit-transition: opacity 0.35s ease;
+  transition: opacity 0.35s ease;
+}
+
+.entry-splash.is-fading {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.entry-splash canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
