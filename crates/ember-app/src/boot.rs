@@ -10,9 +10,11 @@ use ember_core::boot;
 use ember_core::{Color, Rect};
 use ember_render::{ImageReq, Renderer, CANVAS_H, CANVAS_W};
 
+/// Minimum time the entry reveal stays up (skippable on any key), matching `intro.wav`.
+const MIN_REVEAL: Duration = Duration::from_millis(2150);
 /// Longest the loading state stays up after the first frame, ready or not.
-const CAP: Duration = Duration::from_secs(2);
-const FADE: Duration = Duration::from_millis(300);
+const CAP: Duration = Duration::from_millis(3200);
+const FADE: Duration = Duration::from_millis(350);
 
 pub fn logo_req() -> ImageReq {
     ImageReq::embedded(
@@ -102,12 +104,16 @@ impl Loading {
         if std::env::var_os("EMBER_IMG_TIMING").is_some() {
             eprintln!("ember: loading frame at {:.3}: ready={ready} ({})", mono_secs(now), why());
         }
-        if self.fade.get().is_none() && !self.hold && (ready || now.saturating_duration_since(first) >= CAP) {
+        let elapsed = now.saturating_duration_since(first);
+        if self.fade.get().is_none()
+            && !self.hold
+            && ((ready && elapsed >= MIN_REVEAL) || elapsed >= CAP)
+        {
             self.fade.set(Some(now));
             eprintln!(
                 "ember: home ready at {:.3} s since boot ({} after the first frame{})",
                 mono_secs(now),
-                fmt_ms(now.saturating_duration_since(first)),
+                fmt_ms(elapsed),
                 if ready { String::new() } else { format!(", capped: {}", why()) }
             );
         }
@@ -123,9 +129,66 @@ impl Loading {
         // Ease out: quick at first, settling into Home.
         let a = a * a;
         let t = mono_secs(now);
+        let et = elapsed.as_secs_f32();
+        let cx = boot::LOGO_X as f32 + boot::LOGO as f32 * 0.5;
+        let cy = boot::LOGO_Y as f32 + boot::LOGO as f32 * 0.5;
+
         r.set_opacity(a);
         r.fill(Rect::new(0.0, 0.0, CANVAS_W, CANVAS_H), 0.0, boot::BG);
-        r.image(&logo_req(), boot::logo_rect(), 0.0, Color::WHITE);
+
+        // Warm hearth glow pulsing subtly with the 0.46 s Ta-Dum thump.
+        let thump = if et >= 0.46 { (-(et - 0.46) * 7.5).exp() } else { 0.0 };
+        let glow_in = ((et - 0.08) / 0.40).clamp(0.0, 1.0);
+        let glow_settle = 1.0 - 0.40 * ((et - 1.55) / 0.50).clamp(0.0, 1.0);
+        let glow_a = (glow_in * glow_settle + thump * 0.22).clamp(0.0, 1.0);
+        let glow_rings: [(f32, f32); 3] = [
+            (280.0 * (1.0 + thump * 0.16), 0.07 * glow_a),
+            (195.0 * (1.0 + thump * 0.12), 0.13 * glow_a),
+            (125.0 * (1.0 + thump * 0.08), 0.20 * glow_a),
+        ];
+        for (rad, alpha) in glow_rings {
+            r.fill(
+                Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0),
+                rad,
+                boot::DOT.fade(alpha),
+            );
+        }
+
+        // Rising ember sparks drifting upward and fading smoothly.
+        let spark_fade = 1.0 - 0.65 * ((et - 1.65) / 0.45).clamp(0.0, 1.0);
+        for i in 0..24u32 {
+            let fi = i as f32;
+            let r1 = ((fi * 78.233).sin() * 43758.5453).fract().abs();
+            let r2 = ((fi * 19.19).sin() * 12345.67).fract().abs();
+            let r3 = ((fi * 41.7).sin() * 9876.5).fract().abs();
+            let delay = 0.10 + r2 * 0.85;
+            let life = 0.72 + r1 * 0.80;
+            let st = et - delay;
+            if st > 0.0 && st < life {
+                let p = st / life;
+                let sx = cx + (r1 - 0.5) * 180.0 + (r1 - 0.5) * 90.0 * p
+                    + (st * (3.5 + r2 * 5.0)).sin() * (10.0 + r1 * 18.0) * p;
+                let sy = cy + 56.0 + r2 * 45.0 - (120.0 + r3 * 210.0) * p;
+                let sr = (2.2 + r3 * 3.4) * (1.0 - p * 0.5);
+                let sa = (p * std::f32::consts::PI).sin() * spark_fade;
+                let col = if r3 > 0.65 { Color::WHITE } else { boot::DOT };
+                r.fill(Rect::new(sx - sr, sy - sr, sr * 2.0, sr * 2.0), sr, col.fade(sa * 0.9));
+            }
+        }
+
+        // Smooth logo scale-in (0.88 -> 1.00, zero overshoot).
+        let lp = ((et - 0.20) / 0.55).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - lp).powi(3);
+        let scale = if self.hold { 1.0 } else { 0.88 + 0.12 * ease };
+        let l_size = boot::LOGO as f32 * scale;
+        let l_alpha = if self.hold { 1.0 } else { ((et - 0.12) / 0.35).clamp(0.0, 1.0) };
+        r.image(
+            &logo_req(),
+            Rect::new(cx - l_size * 0.5, cy - l_size * 0.5, l_size, l_size),
+            0.0,
+            Color::WHITE.fade(l_alpha),
+        );
+
         for i in 0..boot::DOTS {
             r.fill(
                 boot::dot_rect(i),

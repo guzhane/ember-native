@@ -578,7 +578,12 @@ impl Shell {
                 ember_sfx::Config::default()
             };
             match Sfx::new(cfg) {
-                Ok(s) => self.sfx = Some(s),
+                Ok(s) => {
+                    if self.loading.is_some() {
+                        s.play(Sound::Intro);
+                    }
+                    self.sfx = Some(s);
+                }
                 Err(e) => eprintln!("ember: sounds off: {e}"),
             }
         }

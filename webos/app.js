@@ -466,11 +466,11 @@
   /* ========================================================================
      UI SOUNDS (Felt taps, same WAVs as the Pi; muted while the player is up)
      ======================================================================== */
-  var SOUND_NAMES = ['cursor', 'click', 'back', 'out', 'notify'];
+  var SOUND_NAMES = ['cursor', 'click', 'back', 'out', 'notify', 'intro'];
   /* webos/assets/sounds/ holds copies of assets/sounds/ with the Pi's x3.5 mix gain baked in
      (Android's SoundPool cannot amplify), so Web Audio plays them at unity. */
   var SOUND_GAIN = 1.0;
-  var sfx = { ctx: null, gain: null, buffers: {}, failed: false };
+  var sfx = { ctx: null, gain: null, buffers: {}, pending: {}, failed: false };
 
   function sfxLoad(name) {
     var xhr = new XMLHttpRequest();
@@ -487,6 +487,10 @@
       try {
         var maybe = sfx.ctx.decodeAudioData(xhr.response, function (buf) {
           sfx.buffers[name] = buf;
+          if (sfx.pending[name]) {
+            delete sfx.pending[name];
+            uiSound(name);
+          }
         }, function () {});
         if (maybe && typeof maybe.then === 'function') maybe.then(null, function () {});
       } catch (e2) {}
@@ -527,7 +531,10 @@
         if (r && typeof r.then === 'function') r.then(null, function () {});
       }
       var buf = sfx.buffers[name];
-      if (!buf) return;
+      if (!buf) {
+        if (name === 'intro') sfx.pending[name] = true;
+        return;
+      }
       var src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(sfx.gain);
@@ -5789,6 +5796,10 @@
 
     updateClock();
     setInterval(updateClock, 15000);
+
+    if (window.EmberEntry && typeof window.EmberEntry.start === 'function') {
+      window.EmberEntry.start(uiSound);
+    }
 
     bootProfiles(false);
   }

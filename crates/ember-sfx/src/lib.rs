@@ -39,22 +39,25 @@ pub enum Sound {
     Out,
     /// Toast / notification.
     Notify,
+    /// Boot entry sound (Living Flame / Hearth Ta-Dum).
+    Intro,
     /// Screenshot. Silent by design (SPEC §3): kept so callers needn't special-case it.
     Shutter,
 }
 
 impl Sound {
-    pub const ALL: [Sound; 6] = [
+    pub const ALL: [Sound; 7] = [
         Sound::Cursor,
         Sound::Click,
         Sound::Back,
         Sound::Out,
         Sound::Notify,
+        Sound::Intro,
         Sound::Shutter,
     ];
 
     /// The embedded WAV, or `None` for sounds that are silent. Embedding keeps the binary
-    /// self-contained on the Pi (about 45 KB).
+    /// self-contained on the Pi.
     fn wav(self) -> Option<&'static [u8]> {
         Some(match self {
             Sound::Cursor => include_bytes!("../../../assets/sounds/cursor.wav"),
@@ -62,6 +65,7 @@ impl Sound {
             Sound::Back => include_bytes!("../../../assets/sounds/back.wav"),
             Sound::Out => include_bytes!("../../../assets/sounds/out.wav"),
             Sound::Notify => include_bytes!("../../../assets/sounds/notify.wav"),
+            Sound::Intro => include_bytes!("../../../assets/sounds/intro.wav"),
             Sound::Shutter => return None,
         })
     }

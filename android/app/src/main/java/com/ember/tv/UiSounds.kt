@@ -19,6 +19,8 @@ class UiSounds(context: Context) {
 
     /** name -> SoundPool sample id, only once loaded successfully. */
     private val ready = ConcurrentHashMap<String, Int>()
+    /** Sounds requested before SoundPool finished decoding them (e.g. "intro" on cold boot). */
+    private val queued = ConcurrentHashMap.newKeySet<String>()
 
     init {
         val attrs = AudioAttributes.Builder()
@@ -29,7 +31,14 @@ class UiSounds(context: Context) {
         val pending = ConcurrentHashMap<Int, String>()
         sp.setOnLoadCompleteListener { _, sampleId, status ->
             val name = pending.remove(sampleId) ?: return@setOnLoadCompleteListener
-            if (status == 0) ready[name] = sampleId else Log.w(TAG, "sound $name: load failed ($status)")
+            if (status == 0) {
+                ready[name] = sampleId
+                if (queued.remove(name)) {
+                    play(name)
+                }
+            } else {
+                Log.w(TAG, "sound $name: load failed ($status)")
+            }
         }
         for (name in NAMES) {
             try {
@@ -46,8 +55,13 @@ class UiSounds(context: Context) {
     }
 
     fun play(name: String?) {
+        val key = name ?: return
         val sp = pool ?: return
-        val id = ready[name ?: return] ?: return
+        val id = ready[key]
+        if (id == null) {
+            if (key == "intro") queued.add(key)
+            return
+        }
         try {
             sp.play(id, VOLUME, VOLUME, 1, 0, 1f)
         } catch (e: RuntimeException) {
@@ -59,6 +73,7 @@ class UiSounds(context: Context) {
         val sp = pool ?: return
         pool = null
         ready.clear()
+        queued.clear()
         sp.release()
     }
 
@@ -68,6 +83,6 @@ class UiSounds(context: Context) {
         private const val MAX_STREAMS = 4
         // SoundPool caps volume at 1.0 (the Pi mixes these quiet WAVs at gain 3.5).
         private const val VOLUME = 1f
-        val NAMES = listOf("cursor", "click", "back", "out", "notify")
+        val NAMES = listOf("cursor", "click", "back", "out", "notify", "intro")
     }
 }
