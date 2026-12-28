@@ -1663,8 +1663,13 @@ async fn opensubtitles_search_movie_and_episode() {
             },
             RemoteSubtitle {
                 lang: "tr".into(),
-                title: "Turkish".into(),
+                title: "Turkish #1".into(),
                 url: "https://subs.example/tr-1.srt".into(),
+            },
+            RemoteSubtitle {
+                lang: "tr".into(),
+                title: "Turkish #2".into(),
+                url: "https://subs.example/tr-2.srt".into(),
             },
         ]
     );

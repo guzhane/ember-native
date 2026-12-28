@@ -73,6 +73,56 @@ impl LiveSegRegistry {
     }
 }
 
+/// Bounded FIFO cache of synced WebVTT payloads keyed by opaque 24-hex-char tokens.
+pub struct SyncedSubCache {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+    cap: usize,
+    seq: u64,
+}
+
+impl Default for SyncedSubCache {
+    fn default() -> Self {
+        Self::new(128)
+    }
+}
+
+impl SyncedSubCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(cap.min(128)),
+            order: VecDeque::with_capacity(cap.min(128)),
+            cap: cap.max(1),
+            seq: 0,
+        }
+    }
+
+    pub fn insert(&mut self, vtt: String) -> String {
+        self.seq = self.seq.wrapping_add(1);
+        let seed = format!("subsync:{}:{}:{}", self.seq, ember_data::store::now(), vtt.len());
+        let token = format!(
+            "{}{:08x}",
+            ember_data::art::stem(&seed),
+            (self.seq & 0xffff_ffff) as u32
+        );
+        if self.map.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(token.clone());
+        self.map.insert(token.clone(), vtt);
+        token
+    }
+
+    pub fn get(&self, token: &str) -> Option<String> {
+        if token.len() != 24 || !token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        self.map.get(token).cloned()
+    }
+}
+
 #[derive(Default, PartialEq, Eq)]
 struct MetaSnapshot {
     trex_gen: Option<String>,
@@ -94,6 +144,7 @@ pub struct AppState {
     pub art: Mutex<ArtRegistry>,
     pub live_segs: Mutex<LiveSegRegistry>,
     pub external_subs: Mutex<LiveSegRegistry>,
+    pub synced_subs: Mutex<SyncedSubCache>,
     pub opensubtitles_base: Option<String>,
     pub sync_art_dir: PathBuf,
     pub ui_art_dir: PathBuf,
@@ -145,6 +196,7 @@ impl AppState {
             art: Mutex::new(ArtRegistry::default()),
             live_segs: Mutex::new(LiveSegRegistry::default()),
             external_subs: Mutex::new(LiveSegRegistry::default()),
+            synced_subs: Mutex::new(SyncedSubCache::default()),
             opensubtitles_base: None,
             sync_art_dir,
             ui_art_dir,

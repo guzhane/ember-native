@@ -272,6 +272,8 @@
       selectedSubIdx: -1,
       userChoseSubtitle: false,
       findingSubtitles: false,
+      syncingSubtitles: false,
+      subOffset: 0,
       errorState: false,
       errorBtnIdx: 0,
       upnext: {
@@ -2196,6 +2198,48 @@
     if (elSubtitleOverlay) elSubtitleOverlay.innerHTML = '';
   }
 
+  function formatSubOffset(secs) {
+    var v = Math.round((secs || 0) * 10) / 10;
+    if (v === 0) return '0.0s';
+    return (v > 0 ? '+' : '') + v.toFixed(1) + 's';
+  }
+
+  function applySubtitleOffsetToTrack(track, offsetSecs) {
+    if (!track || !track.cues) return;
+    var cs = track.cues;
+    for (var i = 0; i < cs.length; i++) {
+      var c = cs[i];
+      if (!c) continue;
+      if (typeof c._origStart !== 'number') {
+        c._origStart = c.startTime;
+        c._origEnd = c.endTime;
+      }
+      var ns = Math.max(0, c._origStart + offsetSecs);
+      var ne = Math.max(ns + 0.05, c._origEnd + offsetSecs);
+      try {
+        c.startTime = ns;
+        c.endTime = ne;
+      } catch (e) {}
+    }
+    track._appliedOffset = offsetSecs;
+    if (typeof track._recompute === 'function') {
+      track._recompute(elVideo && typeof elVideo.currentTime === 'number' ? elVideo.currentTime : 0);
+    }
+  }
+
+  function adjustSubtitleOffset(deltaSecs) {
+    var p = state.player;
+    var next = Math.round(((p.subOffset || 0) + deltaSecs) * 10) / 10;
+    if (next < -60) next = -60;
+    if (next > 60) next = 60;
+    p.subOffset = next;
+    var tt = elVideo && elVideo.textTracks;
+    if (tt && p.selectedSubIdx >= 0 && p.selectedSubIdx < tt.length) {
+      applySubtitleOffsetToTrack(tt[p.selectedSubIdx], next);
+    }
+    renderActiveSubtitleCues();
+  }
+
   function renderActiveSubtitleCues() {
     if (!elSubtitleOverlay) return;
     var p = state.player;
@@ -2205,6 +2249,9 @@
       return;
     }
     var track = tt[p.selectedSubIdx];
+    if (track && track.cues && track.cues.length > 0 && (track._appliedOffset || 0) !== (p.subOffset || 0)) {
+      applySubtitleOffsetToTrack(track, p.subOffset || 0);
+    }
     var cues = track && track.activeCues;
     if (!cues || cues.length === 0) {
       elSubtitleOverlay.innerHTML = '';
@@ -2223,11 +2270,15 @@
   function applyActiveSubtitleTrack(trackIdx) {
     var p = state.player;
     p.selectedSubIdx = trackIdx;
+    p.subOffset = 0;
     var tt = elVideo && elVideo.textTracks;
     if (tt) {
       for (var ti = 0; ti < tt.length; ti++) {
         tt[ti].oncuechange = null;
         if (ti === trackIdx) {
+          if ((tt[ti]._appliedOffset || 0) !== 0) {
+            applySubtitleOffsetToTrack(tt[ti], 0);
+          }
           tt[ti].mode = 'hidden';
           tt[ti].oncuechange = renderActiveSubtitleCues;
         } else {
@@ -3246,6 +3297,8 @@
     p.selectedSubIdx = -1;
     p.userChoseSubtitle = false;
     p.findingSubtitles = false;
+    p.syncingSubtitles = false;
+    p.subOffset = 0;
     p.errorState = false;
     p.errorBtnIdx = 0;
     state.layer = 'player';
@@ -3690,6 +3743,10 @@
           items.push({ value: ti, label: sLbl, active: isAct });
         }
       }
+      if (p.selectedSubIdx >= 0 && p.play && !p.play.live) {
+        items.push({ value: 'sync', action: 'sync', label: p.syncingSubtitles ? 'Syncing subtitle…' : 'Auto-sync subtitle', active: false });
+        items.push({ value: 'offset', action: 'offset', label: 'Subtitle delay', val: formatSubOffset(p.subOffset), active: false });
+      }
       if (p.play && p.play.can_find_subtitles) {
         items.push({ value: 'find', action: 'find', label: p.findingSubtitles ? 'Searching subtitles…' : 'Find subtitles', active: false });
       }
@@ -3804,6 +3861,18 @@
       showToast('Audio: ' + it.label, true);
       closeOsdDrawer();
     } else if (p.drawer === 'subtitles') {
+      if (it.action === 'sync') {
+        syncCurrentSubtitle();
+        return;
+      }
+      if (it.action === 'offset') {
+        adjustSubtitleOffset(0.5);
+        var keepOffIdx = idx;
+        openOsdDrawer('subtitles', p.drawerOpenerIdx);
+        state.player.drawerIdx = keepOffIdx;
+        updateFocus();
+        return;
+      }
       if (it.action === 'find') {
         findSubtitlesViaBazarr(false);
         return;
@@ -3939,6 +4008,81 @@
 
       buildOsdActions();
       if (!auto) showToast(resp.message || 'Subtitles added', true);
+    });
+  }
+
+  function syncCurrentSubtitle() {
+    var p = state.player;
+    if (!p.play || !p.play.item || p.play.live || p.selectedSubIdx < 0) {
+      closeOsdDrawer();
+      return;
+    }
+    var subs = p.play.subtitles || [];
+    var sub = subs[p.selectedSubIdx];
+    if (!sub || !sub.url) {
+      showToast('Cannot sync this subtitle track', true);
+      closeOsdDrawer();
+      return;
+    }
+    if (p.syncingSubtitles) {
+      showToast('Already syncing subtitle…', true);
+      closeOsdDrawer();
+      return;
+    }
+
+    p.syncingSubtitles = true;
+    closeOsdDrawer();
+    showToast('Syncing subtitle…', true);
+
+    var sessionId = p.play.play_session_id;
+    var source = p.play.item.source || 'jf';
+    var kind = p.play.item.kind;
+    var id = p.play.item.id;
+    var path = '/api/subtitles/sync/' + encodeURIComponent(source) + '/' + encodeURIComponent(kind) + '/' + encodeURIComponent(id);
+    var body = {
+      url: sub.url,
+      position_secs: (elVideo && typeof elVideo.currentTime === 'number' && isFinite(elVideo.currentTime)) ? elVideo.currentTime : 0
+    };
+
+    apiRequest('POST', path, body, 45000, function (err, resp) {
+      var cur = state.player;
+      if (!cur.play || cur.play.play_session_id !== sessionId) return;
+      cur.syncingSubtitles = false;
+
+      if (err || !resp) {
+        showToast('Subtitle sync failed', true);
+        return;
+      }
+
+      if (resp.status !== 'synced' || !resp.url) {
+        showToast(resp.message || 'Could not sync subtitle', true);
+        return;
+      }
+
+      if (!cur.play.subtitles) cur.play.subtitles = [];
+      var baseLabel = sub.label || sub.title || sub.lang || sub.language || 'Subtitle';
+      baseLabel = baseLabel.replace(/\s*·\s*Synced$/, '');
+      var syncedLabel = baseLabel + ' · Synced';
+      var syncedSub = {
+        index: -1000 - cur.play.subtitles.length,
+        lang: sub.lang || sub.language || 'en',
+        title: syncedLabel,
+        url: resp.url
+      };
+      cur.play.subtitles.push(syncedSub);
+
+      var newTrackIdx = elVideo.textTracks ? elVideo.textTracks.length : 0;
+      var tr = document.createElement('track');
+      tr.kind = 'subtitles';
+      tr.label = syncedLabel;
+      tr.srclang = syncedSub.lang;
+      tr.src = resolveUrl(resp.url);
+      tr.addEventListener('load', renderActiveSubtitleCues);
+      elVideo.appendChild(tr);
+
+      applyActiveSubtitleTrack(newTrackIdx);
+      buildOsdActions();
+      showToast(resp.message || 'Subtitle synced', true);
     });
   }
 
@@ -5150,6 +5294,17 @@
           }
         }
         return;
+      }
+      if (p.drawer === 'subtitles') {
+        var curSubItem = p.drawerItems[p.drawerIdx];
+        if (curSubItem && curSubItem.action === 'offset' && (action === 'left' || action === 'right')) {
+          adjustSubtitleOffset(action === 'left' ? -0.5 : 0.5);
+          var keepSubIdx = p.drawerIdx;
+          openOsdDrawer('subtitles', p.drawerOpenerIdx);
+          state.player.drawerIdx = keepSubIdx;
+          updateFocus();
+          return;
+        }
       }
       if (action === 'back' || action === 'left') {
         closeOsdDrawer();

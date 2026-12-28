@@ -1485,6 +1485,197 @@ async fn find_subtitles_inner(
     .into_response()
 }
 
+// ------------------------------------------------------------------ /api/subtitles/sync/{source}/{kind}/{id}
+
+pub async fn sync_subtitle(
+    State(state): State<Arc<AppState>>,
+    Path((source_str, kind_str, id)): Path<(String, String, String)>,
+    Json(req): Json<SyncSubtitleReq>,
+) -> Response {
+    let source = match source_str.as_str() {
+        "jf" => dm::Source::Jellyfin,
+        "trex" => dm::Source::Trex,
+        _ => return json_err(StatusCode::BAD_REQUEST, "invalid source"),
+    };
+    let kind = match kind_str.as_str() {
+        "movie" => dm::Kind::Movie,
+        "episode" => dm::Kind::Episode,
+        _ => return json_err(StatusCode::BAD_REQUEST, "invalid kind"),
+    };
+
+    if state.sample {
+        return Json(SyncSubtitleResp {
+            status: "unavailable".into(),
+            message: "Subtitle sync is unavailable in sample mode".into(),
+            url: None,
+            offset_secs: 0.0,
+            scale: 1.0,
+            confidence: 0.0,
+        })
+        .into_response();
+    }
+
+    let vtt = match crate::stream::fetch_internal_subtitle_vtt(&state, &req.url).await {
+        Ok(v) => v,
+        Err((status, msg)) => return json_err(status, msg),
+    };
+
+    let cues = crate::subsync::parse_vtt_cues(&vtt);
+    if cues.len() < 5 {
+        return Json(SyncSubtitleResp {
+            status: "error".into(),
+            message: "Subtitle has too few cues to sync".into(),
+            url: None,
+            offset_secs: 0.0,
+            scale: 1.0,
+            confidence: 0.0,
+        })
+        .into_response();
+    }
+
+    let item_ref = dm::ItemRef::new(source, kind, &id);
+    let target = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        state.refresh_indices_if_changed(&store);
+        store.play_target(ProfileId::DEFAULT, &item_ref)
+    };
+    let target = match target {
+        Ok(Some(t)) => t,
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "item not found"),
+        Err(e) => {
+            eprintln!("ember-web: sync_subtitle play_target: {e}");
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "store read failed");
+        }
+    };
+
+    let (stream_url, auth_header): (String, Option<String>) = match source {
+        dm::Source::Jellyfin => {
+            let Some(jf) = &state.jellyfin else {
+                return Json(SyncSubtitleResp {
+                    status: "unavailable".into(),
+                    message: "Jellyfin is not configured".into(),
+                    url: None,
+                    offset_secs: 0.0,
+                    scale: 1.0,
+                    confidence: 0.0,
+                })
+                .into_response();
+            };
+            (jf.stream_url(&id), Some(jf.auth_header()))
+        }
+        dm::Source::Trex => {
+            let Some(xtream) = &state.xtream else {
+                return Json(SyncSubtitleResp {
+                    status: "unavailable".into(),
+                    message: "Trex is not configured".into(),
+                    url: None,
+                    offset_secs: 0.0,
+                    scale: 1.0,
+                    confidence: 0.0,
+                })
+                .into_response();
+            };
+            (
+                xtream.vod_url(target.item.kind, &target.item.id, &target.ext),
+                None,
+            )
+        }
+    };
+
+    let duration_secs = (target.duration_secs > 0).then_some(target.duration_secs as f64);
+    let (win_start, win_dur) =
+        crate::subsync::choose_analysis_window(req.position_secs, duration_secs);
+
+    let pcm = match crate::subsync::extract_audio_pcm(
+        &stream_url,
+        auth_header.as_deref(),
+        win_start,
+        win_dur,
+        Duration::from_secs(35),
+    )
+    .await
+    {
+        Ok(buf) => buf,
+        Err(e) => {
+            eprintln!("ember-web: sync_subtitle audio: {}", state.scrub(&e));
+            return Json(SyncSubtitleResp {
+                status: "error".into(),
+                message: state.scrub(&e),
+                url: None,
+                offset_secs: 0.0,
+                scale: 1.0,
+                confidence: 0.0,
+            })
+            .into_response();
+        }
+    };
+
+    let alignment = tokio::task::spawn_blocking(move || {
+        let activity = crate::subsync::pcm_to_speech_activity(&pcm);
+        crate::subsync::align_cues_to_activity(
+            &activity,
+            win_start,
+            &cues,
+            crate::subsync::MAX_SHIFT_SECS,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(alignment) = alignment else {
+        return Json(SyncSubtitleResp {
+            status: "error".into(),
+            message: "Could not align subtitle to audio".into(),
+            url: None,
+            offset_secs: 0.0,
+            scale: 1.0,
+            confidence: 0.0,
+        })
+        .into_response();
+    };
+
+    if alignment.confidence < crate::subsync::MIN_CONFIDENCE {
+        return Json(SyncSubtitleResp {
+            status: "error".into(),
+            message: "Low confidence — try manual delay".into(),
+            url: None,
+            offset_secs: alignment.offset_secs,
+            scale: alignment.scale,
+            confidence: alignment.confidence,
+        })
+        .into_response();
+    }
+
+    if alignment.is_already_synced() {
+        return Json(SyncSubtitleResp {
+            status: "already_synced".into(),
+            message: alignment.summary_message(),
+            url: None,
+            offset_secs: alignment.offset_secs,
+            scale: alignment.scale,
+            confidence: alignment.confidence,
+        })
+        .into_response();
+    }
+
+    let synced_vtt = crate::subsync::transform_vtt(&vtt, alignment.scale, alignment.offset_secs);
+    let token = {
+        let mut cache = state.synced_subs.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(synced_vtt)
+    };
+
+    Json(SyncSubtitleResp {
+        status: "synced".into(),
+        message: alignment.summary_message(),
+        url: Some(format!("/stream/sub-synced/{token}")),
+        offset_secs: alignment.offset_secs,
+        scale: alignment.scale,
+        confidence: alignment.confidence,
+    })
+    .into_response()
+}
+
 // ------------------------------------------------------------------ /api/art/{token}
 
 pub async fn art(State(state): State<Arc<AppState>>, Path(token): Path<String>) -> Response {

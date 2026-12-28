@@ -648,6 +648,101 @@ pub async fn external_subtitle(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// `GET /stream/sub-synced/{token}` — serves a server-synced WebVTT subtitle from cache.
+pub async fn synced_subtitle(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Response {
+    let vtt = {
+        let cache = state.synced_subs.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(&token)
+    };
+    let Some(vtt) = vtt else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(vtt))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Fetches a WebVTT subtitle payload from one of Ember's own internal `/stream/...` routes.
+/// Rejects arbitrary URLs to prevent SSRF.
+pub async fn fetch_internal_subtitle_vtt(
+    state: &AppState,
+    sub_url: &str,
+) -> Result<String, (StatusCode, &'static str)> {
+    let path = sub_url.trim().split(['?', '#']).next().unwrap_or("");
+
+    if let Some(token) = path.strip_prefix("/stream/sub-synced/") {
+        let vtt = {
+            let cache = state.synced_subs.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(token)
+        };
+        return vtt.ok_or((StatusCode::NOT_FOUND, "subtitle not found"));
+    }
+
+    if let Some(token) = path.strip_prefix("/stream/sub/") {
+        let upstream = {
+            let subs = state.external_subs.lock().unwrap_or_else(|e| e.into_inner());
+            subs.get(token)
+        };
+        let Some(url) = upstream else {
+            return Err((StatusCode::NOT_FOUND, "subtitle not found"));
+        };
+        let req = state
+            .api_http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(15));
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(15), req.send())
+            .await
+            .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "subtitle download timed out"))?
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "subtitle download failed"))?;
+        if !resp.status().is_success() {
+            return Err((StatusCode::BAD_GATEWAY, "subtitle download failed"));
+        }
+        let text = read_bounded_text(resp)
+            .await
+            .map_err(|st| (st, "subtitle payload invalid"))?;
+        return Ok(ember_data::clients::opensubtitles::srt_to_vtt(&text));
+    }
+
+    if let Some(rest) = path.strip_prefix("/stream/jf/") {
+        let Some((id, idx_str)) = rest.split_once("/sub/") else {
+            return Err((StatusCode::BAD_REQUEST, "invalid subtitle url"));
+        };
+        let Ok(index) = idx_str.parse::<i64>() else {
+            return Err((StatusCode::BAD_REQUEST, "invalid subtitle index"));
+        };
+        if !is_safe_id(id) || index < 0 {
+            return Err((StatusCode::BAD_REQUEST, "invalid subtitle url"));
+        }
+        let Some(jf) = &state.jellyfin else {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Jellyfin is not configured"));
+        };
+        let url = format!("{}/Videos/{id}/{id}/Subtitles/{index}/0/Stream.vtt", jf.base());
+        let resp = state
+            .api_http
+            .get(&url)
+            .header("Authorization", jf.auth_header())
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Jellyfin subtitle fetch failed"))?;
+        if !resp.status().is_success() {
+            return Err((StatusCode::BAD_GATEWAY, "Jellyfin subtitle fetch failed"));
+        }
+        let text = read_bounded_text(resp)
+            .await
+            .map_err(|st| (st, "subtitle payload invalid"))?;
+        return Ok(text);
+    }
+
+    Err((StatusCode::BAD_REQUEST, "invalid subtitle url"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
