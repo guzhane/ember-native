@@ -7,6 +7,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import org.json.JSONArray
@@ -39,14 +40,26 @@ class AudioCodecs(context: Context) {
             Log.w(TAG, "audioCodecs: AudioCapabilities failed: $e")
             null
         }
+        val ffmpegAvailable = try {
+            FfmpegLibrary.isAvailable()
+        } catch (e: Throwable) {
+            Log.w(TAG, "audioCodecs: FfmpegLibrary unavailable: $e")
+            false
+        }
         for (codec in CODECS) {
             val decoder = decoderName(codec.mime)
             val passthrough = codec.encoding != null && caps?.supportsEncoding(codec.encoding) == true
-            if (decoder != null || passthrough) {
+            val ffmpeg = ffmpegAvailable && try {
+                FfmpegLibrary.supportsFormat(codec.mime)
+            } catch (_: Throwable) {
+                false
+            }
+            if (decoder != null || passthrough || ffmpeg) {
                 out.put(codec.token)
                 val why = ArrayList<String>()
                 if (decoder != null) why.add("decoder=$decoder")
                 if (passthrough) why.add("passthrough")
+                if (ffmpeg) why.add("ffmpeg")
                 reasons.add("${codec.token}(${why.joinToString(",")})")
             } else {
                 reasons.add("${codec.token}(none)")
