@@ -465,32 +465,35 @@ pub async fn jf_subtitle(
     }
 }
 
+fn resolve_trex_vod_url(state: &AppState, kind_str: &str, id: &str) -> Result<String, StatusCode> {
+    let kind = Kind::parse(kind_str).ok_or(StatusCode::BAD_REQUEST)?;
+    let xtream = state.xtream.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let target = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        state.refresh_indices_if_changed(&store);
+        store.play_target(ProfileId::DEFAULT, &ItemRef::trex(kind, id))
+    };
+    let target = match target {
+        Ok(Some(t)) => t,
+        Ok(None) => return Err(StatusCode::NOT_FOUND),
+        Err(e) => {
+            eprintln!("ember-web: trex play_target error: {e}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    Ok(xtream.vod_url(target.item.kind, &target.item.id, &target.ext))
+}
+
 /// `GET /stream/trex/{kind}/{id}` — proxies Trex VOD stream with `Range` forwarding.
 pub async fn trex_stream(
     State(state): State<Arc<AppState>>,
     Path((kind_str, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(kind) = Kind::parse(&kind_str) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let url = match resolve_trex_vod_url(&state, &kind_str, &id) {
+        Ok(u) => u,
+        Err(st) => return st.into_response(),
     };
-    let Some(xtream) = &state.xtream else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let target = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        state.refresh_indices_if_changed(&store);
-        store.play_target(ProfileId::DEFAULT, &ItemRef::trex(kind, &id))
-    };
-    let target = match target {
-        Ok(Some(t)) => t,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            eprintln!("ember-web: trex play_target error: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    let url = xtream.vod_url(target.item.kind, &target.item.id, &target.ext);
     let mut req = state.stream_http.get(&url);
     if let Some(range) = headers.get(header::RANGE) {
         req = req.header("Range", range.as_bytes());
@@ -505,6 +508,92 @@ pub async fn trex_stream(
             StatusCode::BAD_GATEWAY.into_response()
         }
     }
+}
+
+/// `GET /stream/trex/{kind}/{id}/aac` — fallback stream that copies video untouched and
+/// transcodes audio to stereo AAC in fragmented MP4 for clients that cannot decode AC-3/DTS.
+pub async fn trex_stream_aac(
+    State(state): State<Arc<AppState>>,
+    Path((kind_str, id)): Path<(String, String)>,
+) -> Response {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let url = match resolve_trex_vod_url(&state, &kind_str, &id) {
+        Ok(u) => u,
+        Err(st) => return st.into_response(),
+    };
+
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+            "-analyzeduration",
+            "2000000",
+            "-probesize",
+            "2000000",
+            "-i",
+            &url,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-sn",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ember-web: trex aac fallback failed to spawn ffmpeg: {e}");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let stream = futures_util::stream::unfold((child, stdout), |(child, mut stdout)| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match stdout.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), (child, stdout)))
+            }
+            Err(e) => Some((Err(e), (child, stdout))),
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// `GET /stream/live/{id_with_ext}` — proxies Xtream live `.m3u8` (credential-rewritten) or `.ts`.

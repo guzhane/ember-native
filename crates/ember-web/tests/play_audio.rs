@@ -217,9 +217,9 @@ async fn audio_param_drives_fallback_and_jf_hls_codecs() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(v["error"], "unknown_profile");
 
-    // Trex items ignore the parameter entirely.
+    // Trex items ignore the audio parameter and always offer the stereo AAC fallback.
     let (st, p) = get_json(&c, format!("{base}/api/play/trex/movie/501?audio=aac,ac3")).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(p["url"], "/stream/trex/movie/501");
-    assert!(p["fallback_url"].is_null(), "{p}");
+    assert_eq!(p["fallback_url"], "/stream/trex/movie/501/aac", "{p}");
 }

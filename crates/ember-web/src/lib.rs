@@ -115,6 +115,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/stream/sub/{token}", get(stream::external_subtitle))
         .route("/stream/sub-synced/{token}", get(stream::synced_subtitle))
         .route("/stream/trex/{kind}/{id}", get(stream::trex_stream))
+        .route("/stream/trex/{kind}/{id}/aac", get(stream::trex_stream_aac))
         .route("/stream/live/{id_with_ext}", get(stream::live_stream))
         .route("/stream/live-seg/{token}", get(stream::live_seg))
         // Static assets (fonts, icons)

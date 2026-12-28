@@ -1193,7 +1193,11 @@ pub async fn play(
                 target.item.kind.as_str(),
                 target.item.id
             ),
-            None,
+            Some(format!(
+                "/stream/trex/{}/{}/aac",
+                target.item.kind.as_str(),
+                target.item.id
+            )),
             Vec::new(),
         ),
     };

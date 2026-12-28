@@ -575,7 +575,7 @@ async fn store_endpoints_home_jellyfin_trex_info_live_and_mutations() {
         .await
         .unwrap();
     assert_eq!(p_tx["url"], "/stream/trex/movie/501");
-    assert!(p_tx["fallback_url"].is_null());
+    assert_eq!(p_tx["fallback_url"], "/stream/trex/movie/501/aac");
 
     let p_live: Value = client
         .get(format!("{base}/api/play/live/channel/7001"))
