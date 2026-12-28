@@ -72,9 +72,12 @@ class NativePlayer(
             .setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS)
             .setReadTimeoutMs(HTTP_READ_TIMEOUT_MS)
         val mediaSourceFactory = DefaultMediaSourceFactory(context).setDataSourceFactory(httpFactory)
-        // Default renderers: AC3/EAC3/DTS passthrough to HDMI is chosen automatically from the
-        // sink's AudioCapabilities. Do not force PCM.
-        val renderersFactory = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        // Default renderers + FFmpeg audio extension: hardware decoders and HDMI passthrough are
+        // still preferred (EXTENSION_RENDERER_MODE_ON), and FFmpeg decodes AC3/EAC3/DTS/TrueHD in
+        // software when the device/sink cannot.
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
 
         exoPlayer = ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
